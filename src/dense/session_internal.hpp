@@ -151,6 +151,8 @@ public:
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     Result copy_logits(int row, float* out) override;
+    /// Single-session decode with the normalized final hidden row used by external output heads.
+    Result decode_hidden(const model::DecodeRequest& r, float* hidden);
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }

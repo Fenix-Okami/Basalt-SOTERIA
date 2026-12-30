@@ -1,6 +1,7 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/core/diag_names.hpp"
 
 namespace basalt::dense {
@@ -394,6 +395,19 @@ Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, flo
     return {};
 }
 
+Result Session::decode_hidden(const model::DecodeRequest& r, float* hidden) {
+    if (r.n_tokens != 1 || m_.o.sessions != 1 || m_.split || !hidden)
+        return fail("decode_hidden needs one token on a single session and card");
+    if (auto rc = decode_window(r); !rc.ok()) return rc;
+    const core::OnDevice on(m_.dev);
+    const int h = g_.n_embd;
+    kernels::rms_norm_rows(m_.ws.x, m_.wd.out_norm, m_.ws.xn, 1, h, g_.eps, st_.stream);
+    if (cudaMemcpyAsync(hidden, m_.ws.xn, h * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
+        cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        return fail("the hidden state copy failed");
+    return {};
+}
+
 Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= kWindow) return fail("copy_logits: row out of range");
     cudaStreamSynchronize(st_.stream);
@@ -403,7 +417,7 @@ Result Session::copy_logits(int row, float* out) {
 }
 
 // The weights as the server's map: each layer's pack bytes, at home on the card that runs it (the main card's VRAM, or a
-// later card of the layer split as a peer). The dense stack keeps no layer in RAM (host_weight_bytes=0).
+// later card of the layer split as a peer). Mapped experts count as host weights.
 bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     const std::vector<uint64_t>& bytes = m_.o.layer_bytes;
     if (bytes.empty()) return false;
@@ -419,11 +433,10 @@ bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
 
 std::string Session::info_words() const {
     const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
-    // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
-    // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
-    // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
+    // Keep mapped experts separate from the embedding and the dynamic encoder in the community check.
     const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
-    return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
+    return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) +
+           " host_weight_bytes=" + std::to_string(m_.o.host_weight_bytes) + " host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
            " host_vision_bytes=" + std::to_string(host_vision) +
            " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
 }
