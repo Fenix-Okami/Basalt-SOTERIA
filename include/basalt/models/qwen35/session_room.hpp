@@ -7,6 +7,9 @@
 namespace basalt::models::qwen35 {
 
 constexpr uint64_t kStartMargin = 512ull << 20;
+/// Kept beside it for routed experts where the driver pages device memory: it lowers what the process may still allocate
+/// as the card fills, which the free memory read before the load does not show.
+constexpr uint64_t kPagedMargin = 512ull << 20;
 
 /// Keep only whole layers on the device, counting the allocator's last partial page. Layers left in RAM are read through a
 /// stage of `stage` bytes on the device, which then stays free beside `keep`.

@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <memory>
 
@@ -32,7 +33,8 @@ ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense
     }
     const uint64_t session = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
     const uint64_t slots = o.kv_pool && !o.kv_floor ? 1 : (uint64_t) o.sessions;
-    const uint64_t keep = reserve + kStartMargin + copies + dense::pool_spare_bytes(o)
+    const uint64_t margin = kStartMargin + (platform::gpu_memory_pages() ? kPagedMargin : 0);
+    const uint64_t keep = reserve + margin + copies + dense::pool_spare_bytes(o)
                           + std::max(dense::shared_bytes(g, o), dense::start_scratch_bytes(g, o, {}))
                           + slots * (session + dense::kSessionGraphs);
     const uint64_t stage = dense::expert_stage_bytes(g, o);
