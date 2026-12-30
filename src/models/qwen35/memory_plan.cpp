@@ -3,13 +3,57 @@
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <memory>
 
 namespace basalt::models::qwen35 {
+
+uint64_t expert_ram(uint64_t pinnable, uint64_t embedding) {
+    uint64_t room = core::ram_tier_room(pinnable, core::plan_reserve(platform::ram_reserve()), true), limit = 0;
+    if (std::string why; core::host_pin_budget(limit, why)) room = std::min(room, limit);
+    return room > embedding ? room - embedding : 0;
+}
+
+ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, uint64_t free, uint64_t reserve,
+                       uint64_t ram) {
+    const bool mtp = o.drafter == dense::Drafter::Mtp;
+    const int layers = g.n_layers + (mtp ? 1 : 0);
+    const uint64_t expert = kernels::moe::blob_bytes(g.n_embd, g.moe_ff), layer = expert * (uint64_t) g.moe_experts;
+    uint64_t copies = layers * core::cuda_malloc_bytes(dense::expert_table_bytes(g));
+    // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
+    for (const TensorInfo& t : gg.tensors()) {
+        const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
+        if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
+            !t.name.ends_with("ffn_gate_inp_shexp.weight"))
+            copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
+    }
+    // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
+    const TensorInfo* head = gg.find("output.weight");
+    if (mtp && head && (int) head->type == 44) {
+        const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
+        if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
+            copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
+    }
+    const uint64_t session = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
+    const uint64_t slots = o.kv_pool && !o.kv_floor ? 1 : (uint64_t) o.sessions;
+    const uint64_t margin = kStartMargin + (platform::gpu_memory_pages() ? kPagedMargin : 0);
+    const uint64_t keep = reserve + margin + copies + dense::pool_spare_bytes(o)
+                          + std::max(dense::shared_bytes(g, o), dense::start_scratch_bytes(g, o, {}))
+                          + slots * (session + dense::kSessionGraphs);
+    const uint64_t stage = dense::expert_stage_bytes(g, o);
+    const int resident = resident_expert_layers(layers, layer, free, keep, stage);
+    if (resident == layers) return {layers, 0, copies, 0};
+    // Every layer's most used experts serve more of its choices than whole layers of the same size do. That takes all of them in
+    // RAM, and one conversation: its chunks and windows follow each other, so they can share the slots.
+    const bool keeps = o.sessions == 1 && !mtp && layer * (uint64_t) layers <= ram;
+    const int kept = keeps ? kept_experts(layers, g.moe_experts, expert, free, keep + stage) : 0;
+    return {kept > 0 ? 0 : resident, kept, copies, stage};
+}
 
 // gpu-mode split (plan_cards, split_spec): the layers cut by the shares over each layer's weights and cells, every card
 // keeping its margin and the main card its reserve; no KV pool
@@ -105,27 +149,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (on_card(t.name, o, 0, g.n_layers)) c.weights += weight_bytes(t);
     c.weights = core::cuda_malloc_bytes(c.weights);
     const bool mtp = o.drafter == dense::Drafter::Mtp;
-    uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
+    const TensorInfo* te = gg.find("token_embd.weight");   // mapped host memory
+    const uint64_t embedding = te ? tensor_payload_bytes(*te) : 0;
+    uint64_t copies = 0, stage = 0;   // the forms and the experts' stage make_model adds once the start's checks below have passed
     if (moe) {
-        // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
-        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
-        // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
-        for (const TensorInfo& t : gg.tensors()) {
-            const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
-            if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
-                !t.name.ends_with("ffn_gate_inp_shexp.weight"))
-                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
-        }
-        // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
-        const TensorInfo* head = gg.find("output.weight");
-        if (mtp && head && (int) head->type == 44) {
-            const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
-            if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
-                copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
-        }
+        const auto plan = expert_plan(gg, g, o, c.free > c.weights ? c.free - c.weights : 0, c.reserve,
+                                      expert_ram(ask.host_pinnable.value_or(ask.host_available), embedding));
+        const uint64_t expert = kernels::moe::blob_bytes(g.n_embd, g.moe_ff), layer = expert * (uint64_t) g.moe_experts;
+        const int mapped = g.n_layers + (mtp ? 1 : 0) - plan.resident;
+        c.weights += core::cuda_malloc_bytes(layer * plan.resident) + core::cuda_malloc_bytes(expert * (uint64_t) plan.slots * mapped);
+        p.host.pinned += layer * mapped;
+        copies = plan.copies;
+        stage = plan.stage;
     }
     if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
         for (const TensorInfo& t : gg.tensors()) {
@@ -139,9 +174,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                  : core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, rows, cols));
         }
     }
-    if (const TensorInfo* te = gg.find("token_embd.weight")) p.host.pinned += tensor_payload_bytes(*te);   // mapped host memory
+    p.host.pinned += embedding;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
-    c.workspace = dense::start_scratch_bytes(g, o, bd);
+    c.workspace = dense::start_scratch_bytes(g, o, bd) + stage;
     const uint64_t reserve = c.reserve;
     c.reserve += dense::pool_spare_bytes(o);   // the KV pool leaves it free beside the reserve
     c.kv_per_token = dense::position_bytes(g, o);

@@ -1,0 +1,348 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index ba160d7..655db45 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -466,6 +466,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+                 op->type != GGML_TYPE_IQ1_S   &&
+                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+-        case GGML_OP_MUL_MAT:
+-            return src1->type == GGML_TYPE_F32 || src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
++        case GGML_OP_MUL_MAT: {
++            // ggml_compute_forward_mul_mat also widens half inputs into its F32 work buffer.
++            const auto * traits = ggml_get_type_traits_cpu(src0->type);
++            return src1->type == GGML_TYPE_F32 || src1->type == traits->vec_dot_type ||
++                   (traits->vec_dot_type == GGML_TYPE_F32 && traits->vec_dot != nullptr &&
++                    (src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16));
++        }
+         case GGML_OP_SOFT_MAX_BACK: {
+             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 5b3e473..6cc3225 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -3,4 +3,5 @@
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ #include <vector>
+ #include <cstdio>
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index c195bd6..90c73a4 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -32,4 +32,8 @@
+ #include <fcntl.h>
+ #include <io.h>
++struct iovec {
++    void * iov_base;
++    size_t iov_len;
++};
+ #else
+ #include <fcntl.h>
+@@ -1861,6 +1865,15 @@ struct llama_moe_slot_runtime::impl {
+             size_t done = 0;
+             while (done < r.len) {
++#ifdef _WIN32
++                // Share the seek lock with readv_span on the same file descriptor.
++                std::lock_guard<std::mutex> lock(io_mutex);
++                if (_lseeki64(r.fd, (int64_t) (r.off + done), SEEK_SET) < 0) {
++                    break;
++                }
++                const int got = _read(r.fd, buf.data() + done, (unsigned int) std::min<size_t>(r.len - done, INT_MAX));
++#else
+                 const ssize_t got = ::pread(r.fd, buf.data() + done, r.len - done,
+                                             (off_t) (r.off + done));
++#endif
+                 if (got <= 0) {
+                     break;
+@@ -2205,5 +2218,5 @@ struct llama_moe_slot_runtime::impl {
+                 throw std::runtime_error("failed to seek MoE experts");
+             }
+-            const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
++            const int result = _read(fd, cur[0].iov_base, (unsigned int) std::min<size_t>(cur[0].iov_len, INT_MAX));
+ #else
+             const ssize_t result = preadv(fd, cur, cn, (off_t) (offset + done));
+diff --git a/tools/omni/CMakeLists.txt b/tools/omni/CMakeLists.txt
+index fbd62b4..1360f36 100644
+--- a/tools/omni/CMakeLists.txt
++++ b/tools/omni/CMakeLists.txt
+@@ -93,5 +93,5 @@ add_library(omni
+             omni.cpp
+             omni.h
+-            omni-ios.cpp
++            $<$<NOT:$<PLATFORM_ID:Windows>>:omni-ios.cpp>
+             omni-ios.h
+             tts-condition-graph.cpp
+diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
+index 5abce0f..ed27a57 100644
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -6151,6 +6151,6 @@ void print_with_timestamp(const char* format, ...)
+     static std::mutex print_mtx;
+     std::lock_guard<std::mutex> lk(print_mtx);
+-    std::fwrite(line, 1, (size_t) len, stdout);
+-    std::fflush(stdout);
++    std::fwrite(line, 1, (size_t) len, stderr);
++    std::fflush(stderr);
+ }
+ 
+@@ -6425,5 +6425,6 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+                                             omni::OmniVersion version_request,
+                                             bool fc_mode,
+-                                            const std::string & token2wav_dir, int token2wav_steps);
++                                            const std::string & token2wav_dir, int token2wav_steps,
++                                            int external_hidden = 0, const std::string & voice = {});
+ 
+ struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
+@@ -6500,5 +6501,6 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+                                             omni::OmniVersion version_request,
+                                             bool fc_mode,
+-                                            const std::string & token2wav_dir, int token2wav_steps) {
++                                            const std::string & token2wav_dir, int token2wav_steps,
++                                            int external_hidden, const std::string & voice) {
+     // process the prompt
+     print_with_timestamp("=== omni_init start\n");
+@@ -6588,14 +6590,18 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+         }
+     } else {
+-        LOG_ERR("%s: error: requires shared models or an existing model/context pair\n", __func__);
+-        delete ctx_omni;
+-        return NULL;
++        if (external_hidden <= 0) {
++            LOG_ERR("%s: error: requires shared models or an existing model/context pair\n", __func__);
++            delete ctx_omni;
++            return NULL;
++        }
++        ctx_omni->owns_model = false;
++        ctx_omni->owns_ctx_llama = false;
+     }
+ 
+-    struct common_sampler * sampler = common_sampler_init(model, params->sampling);
++    struct common_sampler * sampler = model ? common_sampler_init(model, params->sampling) : nullptr;
+     ctx_omni->ctx_llama = ctx_llama;
+     ctx_omni->model = model;
+     ctx_omni->ctx_sampler = sampler;
+-    ctx_omni->n_ctx_llm = (int) llama_n_ctx(ctx_llama);
++    ctx_omni->n_ctx_llm = ctx_llama ? (int) llama_n_ctx(ctx_llama) : params->n_ctx;
+ 
+     if (shared != nullptr) {
+@@ -6687,5 +6693,5 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+         bool projector_ok = false;
+         if (tw->proj.initialized) {
+-            const int expected_in_dim  = llama_model_n_embd(model);
++            const int expected_in_dim  = model ? llama_model_n_embd(model) : external_hidden;
+             const int expected_tts_dim = llama_model_n_embd(tts_model);
+             const int expected_emb_dim = tw->emb_text_weight
+@@ -6716,5 +6722,5 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+     }
+ 
+-    const int llm_hidden = llama_n_embd(model);
++    const int llm_hidden = model ? llama_n_embd(model) : external_hidden;
+     if (ctx_omni->t2w_config.version != (ctx_omni->version == omni::OmniVersion::O5 ? omni::flow::T2WVersion::O5
+                                                                                      : omni::flow::T2WVersion::O45)) {
+@@ -6929,5 +6935,5 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+         std::string vocoder_gguf = ctx_omni->token2wav_model_dir +
+             (ctx_omni->version == omni::OmniVersion::O5 ? "/causal_hift.gguf" : "/hifigan2.gguf");
+-        std::string prompt_cache_gguf = ctx_omni->token2wav_model_dir + "/prompt_cache.gguf";
++        std::string prompt_cache_gguf = voice.empty() ? ctx_omni->token2wav_model_dir + "/prompt_cache.gguf" : voice;
+         
+         // Check if all files exist
+@@ -7209,5 +7215,5 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
+     
+     
+-    const struct llama_vocab * vocab = llama_model_get_vocab(model);
++    const struct llama_vocab * vocab = model ? llama_model_get_vocab(model) : nullptr;
+     if (vocab) {
+         auto find_token = [&](const char * token_str) -> llama_token {
+@@ -7578,5 +7584,5 @@ void omni_free(struct omni_context * ctx_omni) {
+     // last reference frees the weights). The borrowed path has none.
+     ctx_omni->shared_models.reset();
+-    common_sampler_free(ctx_omni->ctx_sampler);
++    if (ctx_omni->ctx_sampler) common_sampler_free(ctx_omni->ctx_sampler);
+     // delete ctx_omni->ctx_tts;
+     delete ctx_omni->llm_thread_info;
+@@ -7763,5 +7769,7 @@ void llm_thread_func(omni_context* ctx_omni, common_params* params){
+                     }
+                 }
+-                else if (!embeds->user_text.empty()) {
++                // In a turn-based request the question can accompany image or audio data.
++                if (!embeds->user_text.empty() && (!ctx_omni->duplex_mode ||
++                        (embeds->vision_embed.empty() && embeds->audio_embed.empty()))) {
+                     if (ctx_omni->duplex_mode) {
+                         eval_string(ctx_omni, params, "<unit>", params->n_batch, &ctx_omni->n_past, false);
+@@ -7829,4 +7837,6 @@ static const std::set<llama_token> g_known_empty_token_ids = {
+ static bool is_valid_tts_token(const struct omni_context * ctx, llama_token tid) {
+     if (ctx && ctx->version == omni::OmniVersion::O5) {
++        // Media-only callers already filtered the O5.5 special tokens with their own tokenizer.
++        if (!ctx->ctx_llama) return tid >= 0 && tid < 248044;
+         if (ctx->duplex_mode && tid == ctx->special_token_turn_eos && tid >= 0) {
+             return true;
+@@ -8813,5 +8823,5 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
+     std::mt19937 rng(params->sampling.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params->sampling.seed);
+     const char * retry_env = std::getenv("OMNI_TTS_RETRY_FIRST");
+-    const bool retry_first = retry_env && !std::strcmp(retry_env, "1");
++    const bool retry_first = !ctx_omni->ctx_llama || (retry_env && !std::strcmp(retry_env, "1"));
+     int first_pending = -1;
+     int n_past_tts = 0;   // Python tts_text_start_pos: 0 exactly at the start of a speaking turn
+@@ -10257,9 +10267,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
+                 print_with_timestamp("TTS: finished processing all chunks\n");
+                 
+-                // Merge all WAV files into a single file
++                // A media-only caller receives samples directly from the Token2Wav callback.
+ #if !TARGET_OS_IPHONE
+-    #if !TARGET_OS_IPHONE
+-            merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
+-#endif
++                if (ctx_omni->ctx_llama) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
+ #endif
+                 // Python: end_of_turn = last_id in turn_terminator_token_ids
+@@ -11685,5 +11693,6 @@ static void t2w_thread_func_o5(omni_context * ctx) {
+                 }
+             }
+-            new_turn = event->is_final;
++            // Reset now: this reloads the prompt cache, and the next reply's first sound would wait for it.
++            new_turn = event->is_final && !(ctx->duplex_mode && session.begin_turn());
+         }
+         if (ctx->unit_timing_cb) {
+@@ -16067,4 +16076,77 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
+ }
+ 
++// Media-only sessions use an external language model. No LLM weights, KV cache or sampler are created.
++omni_context * omni_media_init(common_params * params, int hidden, bool speech, const std::string & output_dir,
++                               const std::string & voice) {
++    return omni_init_impl(params, params->vpm_model.empty() ? 1 : 2, speech, params->tts_bin_dir,
++                          99, "gpu:0", false, nullptr, nullptr, nullptr,
++                          output_dir, omni::OmniVersion::O5, false, "", 0, hidden, voice);
++}
++
++bool omni_media_image(omni_context * ctx, const std::string & path, std::vector<std::vector<float>> & chunks) {
++    return ctx->ctx_vision && omni_image_embed_make_chunks_ex(ctx->ctx_vision, ctx->params->cpuparams.n_threads,
++                                                             path, chunks, nullptr);
++}
++
++omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir,
++                                 const std::string & voice) {
++    auto * ctx = omni_init_impl(params, params->vpm_model.empty() ? 1 : 2, true, params->tts_bin_dir,
++                               99, "gpu:0", true, nullptr, nullptr, nullptr,
++                               output_dir, omni::OmniVersion::O5, false, "", 0, hidden, voice);
++    if (ctx) {
++        if (ctx->ctx_vision) vision_set_max_slice_nums(ctx->ctx_vision, 1);
++        ctx->stream_decode_start_time = std::chrono::high_resolution_clock::now();
++        ctx->tts_thread_running = ctx->t2w_thread_running = true;
++        ctx->tts_thread = std::thread(tts_thread_func_duplex_o5, ctx, params);
++        ctx->t2w_thread = std::thread(t2w_thread_func, ctx, params);
++    }
++    return ctx;
++}
++
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks,
++                      std::vector<std::pair<int, int>> & grids) {
++    return ctx->ctx_vision && omni_image_embed_make_chunks_ex(ctx->ctx_vision, ctx->params->cpuparams.n_threads,
++                                                             "", chunks, &grids, &jpeg);
++}
++
++bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
++                     const std::vector<float> & hidden, int width, bool final) {
++    if (!ctx->duplex_mode || ctx->ctx_llama || hidden.size() != ids.size() * width) return false;
++    {
++        // A reply may follow an interruption at once: let the vocoder finish clearing the old one.
++        auto & info = *ctx->t2w_thread_info;
++        std::unique_lock<std::mutex> lock(info.mtx);
++        info.cv.wait_for(lock, std::chrono::seconds(2), [&] { return !ctx->break_event.load(); });
++    }
++    auto item = std::make_unique<LLMOut>();
++    item->audio_generation = ctx->tts_thread_info->audio_generation.load();
++    item->token_ids = ids;
++    item->hidden_states = hidden;
++    item->n_embd = width;
++    item->round_idx = frame;
++    item->llm_finish = true;
++    item->is_end_of_turn = final;
++    return enqueue_tts(ctx, std::move(item));
++}
++
++bool omni_media_speak(omni_context * ctx, const std::string & text, const std::vector<int32_t> & ids,
++                      const std::vector<float> & hidden, int width) {
++    if (!ctx->use_tts || ctx->ctx_llama || ids.empty() || hidden.size() != ids.size() * width ||
++        ctx->tts_thread.joinable() || ctx->t2w_thread.joinable()) return false;
++    ctx->stream_decode_start_time = std::chrono::high_resolution_clock::now();
++    ctx->speek_done = false;
++    ctx->tts_thread_running = ctx->t2w_thread_running = true;
++    ctx->tts_thread = std::thread(tts_thread_func, ctx, ctx->params);
++    ctx->t2w_thread = std::thread(t2w_thread_func, ctx, ctx->params);
++    auto item = std::make_unique<LLMOut>();
++    item->text = text;
++    item->token_ids = ids;
++    item->hidden_states = hidden;
++    item->n_embd = width;
++    item->llm_finish = item->is_end_of_turn = true;
++    ctx->llm_generation_done = true;
++    return enqueue_tts(ctx, std::move(item)) && omni_duplex_drain_tts_audio(ctx, 180000, 800);
++}
++
+ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
+                                  int max_wait_ms,
+diff --git a/tools/omni/omni.h b/tools/omni/omni.h
+index 1e9f65f..23c89a1 100644
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -15,4 +15,6 @@
+ #if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__))
+ #include <dirent.h>
++#elif defined(_WIN32)
++#include <filesystem>
+ #endif
+ #include <queue>
+@@ -388,4 +390,15 @@ inline std::string omni_resolve_model_file(const std::string & dir, const std::s
+     }
+     return best.empty() ? canonical : dir + "/" + best;
++#elif defined(_WIN32)
++    std::string best;
++    std::error_code ec;
++    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
++        const auto & path = it->path();
++        if (path.extension() != ".gguf") continue;
++        const std::string name = path.filename().string();
++        if ((name.find("projector") != std::string::npos) != want_projector) continue;
++        if (best.empty() || name < best) best = name;
++    }
++    return best.empty() ? canonical : dir + "/" + best;
+ #else
+     return canonical;
+@@ -1192,4 +1205,18 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
+ 
+ 
++// voice: the speech decoder's prompt cache, or empty for the one beside its models.
++omni_context * omni_media_init(common_params * params, int hidden, bool speech, const std::string & output_dir,
++                               const std::string & voice);
++omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir,
++                                 const std::string & voice);
++// grids: one {rows, columns} per chunk, then the slice layout.
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks,
++                      std::vector<std::pair<int, int>> & grids);
++bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
++                     const std::vector<float> & hidden, int width, bool final);
++bool omni_media_image(omni_context * ctx, const std::string & path, std::vector<std::vector<float>> & chunks);
++bool omni_media_speak(omni_context * ctx, const std::string & text, const std::vector<int32_t> & ids,
++                      const std::vector<float> & hidden, int width);
++
+ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
+                                  int max_wait_ms = 120000,
+diff --git a/tools/omni/vision.cpp b/tools/omni/vision.cpp
+index 8cd51f7..a556e2c 100644
+--- a/tools/omni/vision.cpp
++++ b/tools/omni/vision.cpp
+@@ -8,5 +8,5 @@ void * g_preloaded_encoder = nullptr;
+ 
+ // vtrace writes to stderr and OMNI_TRACE_FILE when set.
+-static void vtrace(const char * fmt, ...) __attribute__((format(printf, 1, 2)));
++static void vtrace(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+ 
+ #include "ggml.h"
+@@ -3185,5 +3185,5 @@ struct image_manipulation {
+     static void pil_bicubic_resize(const vision_image_u8 & img, vision_image_u8 & dst, int target_width, int target_height) {
+         constexpr int precision_bits = 32 - 8 - 2;
+-        auto clip8 = [](int32_t v) -> uint8_t {
++        auto clip8 = [precision_bits](int32_t v) -> uint8_t {
+             if (v >= (1 << precision_bits << 8)) {
+                 return 255;

@@ -1,8 +1,11 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "host_experts.hpp"
+
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -122,7 +125,14 @@ struct MoeScratch {
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
+    // with a layer's experts in mapped RAM (kernels::moe::bring_experts): room on the card for a layer's blobs, a call's copies,
+    // each expert's address for the call [experts], and the hand-off to the CPU (without a bell: none)
+    uint8_t* stage = nullptr;
+    kernels::moe::ExpertCopies copies;
+    unsigned long long* now = nullptr;
+    kernels::moe::HostShare host;
 };
+constexpr int kHostChunk = 128;  // the most rows of a prompt chunk whose experts the CPU takes a share of
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
@@ -167,9 +177,10 @@ public:
     Weights w;
     Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
-    Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
+    Arena dec_arena, pre_arena, moe_arena, wmoe_arena, moe_stage, wmoe_stage;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
+    std::unique_ptr<HostExperts> host_experts;   // Options::cpu_experts (null: the card computes every expert)
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
     ChunkScratch cs;
@@ -215,7 +226,8 @@ public:
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
-    std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
+    // what is made once the weights have landed (attach_drafter): bd_dec's forms, the Q8 plane copies, the experts' slots
+    std::vector<std::function<bool(void*)>> drafter_steps;
     size_t drafter_tmp = 0;                      // the scratch they go through
     void* enc_arena = nullptr;
     size_t enc_bytes = 0;

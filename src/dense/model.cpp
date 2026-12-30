@@ -191,7 +191,7 @@ bool attach_drafter(Model& m, std::string& err) {
     if (tmp) cudaFree(tmp);
     m.drafter_steps.clear();
     if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
+        err = m.o.arch + ": laying out the weights for decode windows failed";
         return false;
     }
     return true;
@@ -267,6 +267,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    host_experts.reset();
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -449,6 +450,9 @@ bool Model::ensure_chunk(std::string& err, bool is_stage) {
 }
 
 namespace {
+// The blobs of one layer's experts.
+size_t expert_layer_bytes(const Geometry& g) { return (size_t) g.moe_experts * kernels::moe::blob_bytes(g.n_embd, g.moe_ff); }
+
 // The bytes moe_scratch reserves for R rows.
 size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
@@ -457,8 +461,8 @@ size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
-    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4, brought = 3 * E * 8 + 4;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + brought + 26 * 256;
 }
 
 // A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
@@ -492,9 +496,29 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.ptr = arena.take<unsigned long long>(P);
     ms.start = arena.take<int32_t>(P + 2);
     ms.n_groups = arena.take<int32_t>(1);
-    return ms.n_groups != nullptr;
+    ms.now = arena.take<unsigned long long>(E);
+    ms.copies.from = arena.take<unsigned long long>(E);
+    ms.copies.to = arena.take<unsigned long long>(E);
+    ms.copies.n = arena.take<int32_t>(1);
+    return ms.copies.n != nullptr;
+}
+
+// The stages of a model whose experts lie in mapped RAM, in part or whole: a prompt chunk's and a decode window's.  A lone
+// session's chunks and windows follow each other and share one; with more a chunk reads beside other slots' windows.
+bool moe_stages(Model& m) {
+    const auto mapped = [](const Layer& L) { return L.experts_mapped; };
+    if (!std::any_of(m.w.layers.begin(), m.w.layers.end(), mapped) && !(m.w.mtp.present && mapped(m.w.mtp.layer))) return true;
+    const size_t bytes = expert_layer_bytes(m.g);
+    if (!m.moe_stage.reserve(bytes) || (m.o.sessions > 1 && !m.wmoe_stage.reserve(bytes))) return false;
+    m.moe.stage = (uint8_t*) m.moe_stage.take_bytes(bytes);
+    m.wmoe.stage = m.o.sessions > 1 ? (uint8_t*) m.wmoe_stage.take_bytes(bytes) : m.moe.stage;
+    return true;
 }
 }  // namespace
+
+uint64_t expert_stage_bytes(const Geometry& g, const Options& o) {
+    return (o.sessions > 1 ? 2 : 1) * core::cuda_malloc_bytes(expert_layer_bytes(g));
+}
 
 uint64_t position_bytes(const Geometry& g, const Options& o) {
     int n_attn = 0;
@@ -678,9 +702,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
-                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
+                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false) || !moe_stages(*m))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
+    }
+    if (o.cpu_experts && std::any_of(w.layers.begin(), w.layers.end(), [](const Layer& L) { return L.n_slots > 0; })) {
+        if (!(m->host_experts = HostExperts::make(g, kHostChunk, err))) {
+            err = o.arch + ": " + err;
+            return nullptr;
+        }
+        m->moe.host = m->wmoe.host = m->host_experts->share();
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
         err = o.arch + ": out of device memory for the decode scratch";

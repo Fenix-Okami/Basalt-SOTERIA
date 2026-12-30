@@ -93,33 +93,36 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                                    const model::PrefillCallbacks&) {
+    // one grid of merged rows: row j at (t, h, w) = (0, j / nx, j % nx), the text after it max(nx, ny) places on
+    const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
+    const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
+    std::vector<int32_t> places;
+    for (int j = 0; j < n_rows; ++j) {
+        if (grid) places.insert(places.end(), {0, j / nx, j % nx});
+        else places.insert(places.end(), {j, j, j});
+    }
+    return prefill_placed(rows, n_rows, pos, places.data(), grid ? std::max(nx, ny) : n_rows);
+}
+
+Result Session::prefill_placed(const float* rows, int n_rows, int64_t pos, const int32_t* places, int64_t span) {
     if (n_rows == 0) return {};
     if (n_rows < 0 || pos < 0 || pos > m_.o.max_context - n_rows) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
     cells_valid_ = std::min(cells_valid_, pos);
-    // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
-    const int64_t p = pos + st_.rope_delta;
-    const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
-    const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
-    std::vector<int32_t> pos3;
+    std::vector<int32_t> pos3(places, places + (size_t) n_rows * 3);
+    for (int32_t& p : pos3) p += (int32_t) (pos + st_.rope_delta);
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
     for (int at = 0; at < n_rows;) {
         const int n = std::min(m_.chunk, n_rows - at);
-        pos3.resize((size_t) n * 3);
-        for (int t = 0; t < n; ++t) {
-            const int j = at + t;
-            pos3[(size_t) t * 3] = (int32_t) (grid ? p : p + j);
-            pos3[(size_t) t * 3 + 1] = (int32_t) (grid ? p + j / nx : p + j);
-            pos3[(size_t) t * 3 + 2] = (int32_t) (grid ? p + j % nx : p + j);
-        }
         std::string err;
-        if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
+        if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data() + (size_t) at * 3, err))
+            return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (cells_valid_ == pos + at) cells_valid_ += n;
         at += n;
     }
-    if (grid) st_.rope_delta += std::max(nx, ny) - n_rows;
+    st_.rope_delta += span - n_rows;
     return {};
 }
 

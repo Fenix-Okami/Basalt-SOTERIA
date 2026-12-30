@@ -768,6 +768,12 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "minicpmo":
+            if a.drafter or a.head == "nvfp4":
+                ap.error("MiniCPM-o 5.5 uses its BF16 head converted to FP8 and has no drafter")
+            import checkpoint_minicpmo as O
+            O.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)

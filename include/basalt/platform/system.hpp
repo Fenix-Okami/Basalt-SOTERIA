@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <optional>
 #include <string>
@@ -104,6 +105,10 @@ private:
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
 void set_stdio_binary();
+
+/// Standard output as a stream of its own for binary messages, with standard input in binary mode too. What the process
+/// prints to stdout afterwards goes to standard error, so a library's prints stay out of the messages. Null on failure.
+std::FILE* take_stdout();
 
 /// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a
 /// pipe or a file.

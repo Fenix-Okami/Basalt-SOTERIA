@@ -109,6 +109,9 @@ public:
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
+    /// Embedding rows with a rope place each: row j at {t, h, w} = places[3j ..], counted from the next text row's
+    /// place. The text after them goes on `span` places from there.
+    Result prefill_placed(const float* rows, int n_rows, int64_t pos, const int32_t* places, int64_t span);
 
     // The running state for the shared checkpoint transfer: the positions, tail coordinates and ring extent on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's
@@ -151,6 +154,8 @@ public:
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     Result copy_logits(int row, float* out) override;
+    /// Single-session decode with the normalized final hidden row used by external output heads.
+    Result decode_hidden(const model::DecodeRequest& r, float* hidden);
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
