@@ -109,6 +109,9 @@ public:
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
+    /// Embedding rows with a rope place each: row j at {t, h, w} = places[3j ..], counted from the next text row's
+    /// place. The text after them goes on `span` places from there.
+    Result prefill_placed(const float* rows, int n_rows, int64_t pos, const int32_t* places, int64_t span);
 
     // The running state for the shared checkpoint transfer: the positions, tail coordinates and ring extent on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's
