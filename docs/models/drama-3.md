@@ -29,6 +29,24 @@ The waveform codec stays loaded during generation so that the command can detect
   --text 'Good night.' --out .\night.wav
 ```
 
+## Speak several texts at once
+
+Add `--batch 2`, `4` or `8` to speak that many texts at the same time. All of them together take less time, but each one
+takes longer. A finished text makes room for the next one. Every text keeps its own history, seed and retries.
+
+```powershell
+& $py -m src.models.qwen35.drama3 --model $pack --batch 4 `
+  --text 'Good morning.' --out .\morning.wav `
+  --text 'Good night.' --out .\night.wav
+```
+
+Each text that runs beside others needs VRAM for its state, which leaves room for fewer experts. The amount grows with
+`--max-frames` and with texts long enough for several chunks. The chunks of one text depend on each other and run in
+order, so split a long script into several texts to speak its parts at once. With `--no-cpu-experts`, a batch
+writes the same files as single texts. `--stream` plays one text at a time and can't be combined with it.
+
+## Text and takes
+
 Within one text, Fish speaker tags `<|speaker:0|>` through `<|speaker:15|>` identify turns.
 Speaker changes start new chunks. Fish carries recent audio and text into the next prompt.
 Pair a tag with a voice sample as described below. The CLI and `SpeechSession` use Fish's reference
@@ -58,7 +76,8 @@ only part of the text. Neither the CLI nor the session runs a speech recognizer.
 
 Each frame contains one semantic code and nine residual codes. The codec produces 2048 samples
 per frame at 44,100 Hz, mono PCM16. Divide the reported decode frames per second by 21.53
-to get the fraction of real time. Decode timing includes the waveform and the silence checks.
+to get the fraction of real time. Decode timing includes the waveform and the silence checks, and in a batch
+the work for the other texts.
 Prompt processing, the last piece of the waveform, retries and startup take additional time.
 Use `Measure-Command` around the whole command for wall time.
 
@@ -102,7 +121,7 @@ For a dialogue, repeat `--voice` and `--voice-text` in order and start each tran
 speaker tag, such as `<|speaker:1|>`. A transcript without a tag belongs to speaker 0, as does
 untagged text. The codec's encoder reads the samples and leaves the GPU before the backbone loads.
 Samples count toward the prompt's 8192 rows, at 21.53 rows per second of audio plus the transcript.
-The backbone reads them once. Later prompts restore the state behind them.
+The backbone reads them once for each text of a batch. Later prompts restore the state behind them.
 
 ## Keep the model loaded between requests
 
@@ -218,7 +237,7 @@ ctest --test-dir build -C Release -R '^qwen35_drama3_' --no-tests=error --output
 
 The pack test checks the speech sections and geometry on the CPU. The native session test checks
 a known semantic prediction and agreement between token IDs, embeddings and cached steps on
-host and CUDA streams. The speech test checks recovery, Basalt's codebook decoder against
+host and CUDA streams, and between lines alone and together. The speech test checks recovery, Basalt's codebook decoder against
 Fish's with the same INT8 weights, and both WAV headers and lengths across reuse.
 Listen to the result or transcribe it separately to check the words.
 
@@ -261,11 +280,12 @@ The [native API](../../include/basalt/models/qwen35/drama3.h) adapts the
 [Basalt-ERIS interface](https://github.com/Fenix-Okami/Basalt-ERIS/blob/ca446fdc06ad450278e8c765724c0efa10ccf607/docs/model-file/drama3.md).
 Each prefill resets the 40-layer hybrid decoder. It returns normalized 2048-wide hidden rows
 and the last row's 4097 logits, ordered as EOS followed by semantic IDs 248099 through 252194.
-Each step takes one embedding with audio feedback. The [speech command](../../src/models/qwen35/drama3.py)
+Each step takes one embedding with audio feedback, or one for each of several lines, the sequences that a batch
+speaks side by side. Their rows go through the layers in one window, so each expert is copied once for all of them. The [speech command](../../src/models/qwen35/drama3.py)
 uses Fish's tokenizer and Basalt's codebook decoder to produce that feedback.
 
 The [codebook decoder](../../src/models/qwen35/drama3_tower.cu) draws the nine residual codes of a frame with 13
-layers, in one CUDA graph. Its layer kernels come from [drama-rs](https://github.com/apiplant/drama-rs). At load the
+layers, in one CUDA graph for 1, 2, 4 or 8 lines. Its layer kernels come from [drama-rs](https://github.com/apiplant/drama-rs). At load the
 command rounds the decoder's matrices from BF16 to INT8, with one FP16 scale for every 128 inputs, and keeps the 1024
 head rows that the codec has codes for. Fish's PyTorch code reads the prompt with the same weights and fills the same
 attention cache. The sampler follows Fish's reference rules, takes its noise from PyTorch's generator, so `--seed`
