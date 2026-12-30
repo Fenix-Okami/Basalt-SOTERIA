@@ -22,6 +22,13 @@ constexpr int resident_expert_layers(int layers, uint64_t bytes, uint64_t free, 
     return fit(keep) == layers ? layers : fit(keep + stage);
 }
 
+/// How many experts of `bytes` bytes, at most `experts`, each of `layers` layers keeps on the device beside `keep`.
+constexpr int kept_experts(int layers, int experts, uint64_t bytes, uint64_t free, uint64_t keep) {
+    int n = bytes && free > keep ? experts : 0;
+    while (n > 0 && core::cuda_malloc_bytes(bytes * (uint64_t) layers * (uint64_t) n) > free - keep) --n;
+    return n;
+}
+
 inline std::string session_refusal(int sessions, int64_t context, uint64_t need, uint64_t reserve, uint64_t free) {
     constexpr uint64_t margin = kStartMargin;
     const uint64_t total = need + reserve + margin;

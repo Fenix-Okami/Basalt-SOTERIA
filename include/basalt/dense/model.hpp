@@ -69,7 +69,10 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     bool experts_mapped = false;   ///< the expert blobs reside in page-locked host memory
-    const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    uint8_t* expert_slots = nullptr;    ///< of a mapped layer: device [n_slots] blobs, copies of its most used experts
+    int n_slots = 0;
+    unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's address on the card, 0 without one there
+    float* expert_scores = nullptr;     ///< with slots: device [moe_experts] (kernels::moe::KeptExperts)
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -179,7 +182,7 @@ using ModelPtr = std::unique_ptr<Model, ModelDeleter>;
 /// sessions (at most kWindow rows in all) run as one batch through `ModelSession::decode_batch`.
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err);
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
-/// (the block drafter's planes and copies).
+/// (the block drafter's planes and copies), and the experts' slots filled.
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
@@ -276,6 +279,8 @@ int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
 /// Device bytes of the stages a start with experts in mapped RAM copies a layer's used blobs to (MoeScratch::stage).
 uint64_t expert_stage_bytes(const Geometry& g, const Options& o);
+/// Device bytes of a layer's Layer::expert_blobs and expert_scores.
+constexpr uint64_t expert_table_bytes(const Geometry& g) { return ((uint64_t) g.moe_experts * 12 + 7) / 8 * 8; }
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

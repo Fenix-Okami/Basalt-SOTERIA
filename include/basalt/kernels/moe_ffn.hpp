@@ -43,16 +43,62 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 
 /// The pairs p = t * n_used + k of T tokens' choices idx [T][n_used] grouped by expert, for the grouped products of a prompt
 /// chunk: bounds [n_expert + 1] (the first entry of each expert's run), and for entry i its token row tok[i], its pair
-/// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.
-void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
+/// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.  With `blobs`
+/// (device [n_expert]) the pairs of an expert whose address is 0 are left out.
+void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream,
+           const unsigned long long* blobs = nullptr);
 
-/// The blobs a call uses, copied from mapped host memory to the card, where its products read them at the card's own rate: blob i,
-/// at address src[i], to stage + i * bytes for each i < n whose run [bounds[i], bounds[i + 1]) holds a pair. A chunk passes its
-/// layer's blob addresses and group's bounds; a window moe_plan's ptr and start with `count` its n_groups (device [1]: the runs
-/// from *count on are not read). `bytes` is a multiple of 16. A programmatic dependent (pdl.hpp); the launch after it goes
-/// plain, since a product may read its weights before its pdl_wait.
-void stage_experts(const unsigned long long* src, const int32_t* bounds, const int32_t* count, int n, size_t bytes, uint8_t* stage,
-                   void* stream);
+/// A layer whose experts lie in mapped host memory. The card may keep copies of the most used ones; without, `blobs` and
+/// `scores` are null.
+struct KeptExperts {
+    const uint8_t* home = nullptr;         ///< [n_expert] blobs, mapped
+    size_t blob = 0;                       ///< a multiple of 16
+    int n_expert = 0;                      ///< at most 512
+    unsigned long long* blobs = nullptr;   ///< device [n_expert]: an expert's copy on the card, 0 without one
+    float* scores = nullptr;               ///< device [n_expert]: the rows that chose it, each worth less with every later row
+};
+/// The copies of one bring_experts call: from and to [n_expert], n [1] (device).
+struct ExpertCopies {
+    unsigned long long *from = nullptr, *to = nullptr;
+    int32_t* n = nullptr;
+};
+/// The words of a hand-off to the host's processor, in mapped memory. The host answers a changed `ring` by storing it in `done`.
+struct HostBell {
+    const uint8_t* home = nullptr;   ///< the experts' (KeptExperts::home)
+    uint32_t ring = 0;
+    uint32_t pairs = 0;              ///< of the hand-off
+    uint32_t apart[12] = {};         // the card's words and the host's on their own cache lines
+    uint32_t done = 0;
+    uint32_t abort = 0;              ///< not 0: the card waits for no answer
+};
+/// The experts the host computes for the card's rows. All but `rings` lie in mapped memory at one address for both.
+struct HostShare {
+    HostBell* bell = nullptr;
+    int rows = 0;                    ///< the most rows of a hand-off: a call of more brings every expert to the card
+    float* x = nullptr;              ///< [rows][hidden]
+    int32_t* experts = nullptr;      ///< [rows * used]: a pair's expert, -1 when the card computes it
+    float* y = nullptr;              ///< [rows * used][hidden]: the host's outputs
+    uint32_t* rings = nullptr;       ///< device [1]: the last ring
+};
+constexpr int kKeepRows = 32;         ///< a score halves in so many rows
+constexpr int kShareRows = 100;       ///< and in so many where the host takes a share
+constexpr float kShareGain = 1.0f;    ///< by how much a copied expert's score then exceeds the one it replaces
+constexpr int kHostRows = 8;          ///< an expert more rows of a call chose is worth a copy
+
+/// The experts that the choices idx [rows][used] name and the card does not hold, brought to the call's products. Those of the
+/// highest scores are copied over the kept ones of the lowest that idx does not name; where `h` has a bell, for a gain of more
+/// than kShareGain alone. The others are copied to stage + e * blob, or handed to the host with the rows x [rows][hidden] when
+/// at most kHostRows rows chose them. now [n_expert] (device) gets the address of each expert the rows chose, 0 when the host
+/// computes it (moe_plan and group leave its pairs out). A programmatic dependent (pdl.hpp); the launch after it goes plain,
+/// since a product may read its weights before its pdl_wait.
+void bring_experts(const int32_t* idx, int rows, int used, const float* x, int hidden, const KeptExperts& k, const ExpertCopies& c,
+                   uint8_t* stage, const HostShare& h, unsigned long long* now, void* stream);
+/// Waits for the host's outputs of the last bring_experts and writes them to their pairs' rows of y [rows * used][hidden], FP32
+/// or FP16.
+void take_shared(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, float* y, int hidden,
+                 void* stream);
+void take_shared_f16(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, uint16_t* y, int hidden,
+                     void* stream);
 
 /// A decode window's experts on tensor cores (FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width 512
 /// (or 256 for tensor-parallel shards): the normed rows x [rows][hidden] (FP32), moe_plan's groups (expert_plan.hpp;

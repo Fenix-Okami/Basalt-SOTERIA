@@ -126,6 +126,13 @@ int main() {
     check(resident_expert_layers(40, layer, keep + stage - 1, keep, stage) == 0, "no device room for experts");
     check(resident_expert_layers(41, layer, keep + all, keep, stage) == 41, "resident stack with drafter keeps no stage");
     check(resident_expert_layers(41, layer, keep + all - 1, keep, stage) == 39, "the first spill also makes room for the stage");
+    using basalt::models::qwen35::kept_experts;
+    constexpr uint64_t expert = layer / 256;
+    const uint64_t slots = basalt::core::cuda_malloc_bytes(40 * 100 * expert);
+    check(kept_experts(40, 256, expert, keep + slots, keep) == 100, "a hundred experts of each layer at a page boundary");
+    check(kept_experts(40, 256, expert, keep + slots - 1, keep) == 99, "one byte short keeps one fewer of each layer");
+    check(kept_experts(40, 256, expert, keep + 40 * layer * 2, keep) == 256, "no more than a layer has");
+    check(kept_experts(40, 256, expert, keep, keep) == 0, "no device room for kept experts");
     using basalt::models::qwen35::session_refusal;
     const auto why = session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1152ull << 20);
     check(why.find("628 MiB short") != std::string::npos && why.find("max-running") == std::string::npos,

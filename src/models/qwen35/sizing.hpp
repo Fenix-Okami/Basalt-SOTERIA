@@ -16,13 +16,19 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 uint64_t weight_bytes(const TensorInfo& t);
 
 struct ExpertPlan {
-    int resident;
+    int resident;     ///< the first layers whose experts are all on the card alone; the others' are in mapped RAM
+    int slots;        ///< the experts each of those keeps on the card besides (dense::Layer::n_slots)
     uint64_t copies;
     uint64_t stage;   ///< dense::expert_stage_bytes, 0 with every layer on the card
 };
 
-/// Room after the dense weights, before loading experts. Used by the dry run and the actual load.
-ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, uint64_t free, uint64_t reserve);
+/// Room after the dense weights, before loading experts. Used by the dry run and the actual load. `ram`: what the experts may
+/// page-lock (expert_ram).
+ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, uint64_t free, uint64_t reserve,
+                       uint64_t ram);
+/// The RAM a start may page-lock for its routed experts with `pinnable` bytes left to lock, `embedding` of them the token
+/// embedding's.
+uint64_t expert_ram(uint64_t pinnable, uint64_t embedding = 0);
 
 /// Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi);

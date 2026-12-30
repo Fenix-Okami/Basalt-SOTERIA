@@ -1,6 +1,7 @@
 // src/kernels/cuda/moe_ffn.cu - the routed-expert FFN steps of moe_ffn.hpp (the decode experts' products: moe_tile.cu).
 #include "basalt/kernels/moe_ffn.hpp"
 
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
@@ -15,7 +16,8 @@ namespace {
 
 constexpr int kMaxExperts = 512;       // top_k's shared probabilities
 constexpr int kMaxUsed = 16;
-constexpr int kStageBlocks = 384, kStageThreads = 256;   // stage_experts: enough loads in flight to fill the bus
+constexpr int kCopyBlocks = 384, kCopyThreads = 256;   // bring_experts: enough loads in flight to fill the bus
+constexpr float kUse = 65536.0f;       // a row's use of an expert in fixed point: a sum does not depend on its order
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -87,12 +89,14 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
 
 // the pairs grouped by expert (one block: a prompt chunk's pairs are few)
 __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__ idx, int pairs, int n_used, int n_expert,
+                                                     const unsigned long long* __restrict__ blobs,
                                                      int32_t* __restrict__ bounds, int32_t* __restrict__ tok,
                                                      int32_t* __restrict__ dst, int32_t* __restrict__ exp) {
     __shared__ int32_t cnt[kMaxExperts], cur[kMaxExperts];
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) cnt[e] = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < pairs; i += blockDim.x) atomicAdd(&cnt[idx[i]], 1);
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x)
+        if (!blobs || blobs[idx[i]]) atomicAdd(&cnt[idx[i]], 1);
     __syncthreads();
     if (threadIdx.x == 0) {
         int run = 0;
@@ -105,6 +109,7 @@ __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__
     }
     __syncthreads();
     for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
+        if (blobs && !blobs[idx[i]]) continue;
         const int e = idx[i], at = atomicAdd(&cur[e], 1);
         tok[at] = i / n_used;
         dst[at] = i;
@@ -112,23 +117,139 @@ __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__
     }
 }
 
-// The used blobs in pieces of one load a thread, dealt out in turn over the grid whatever the blobs' number. What the kernel
-// before writes (src, bounds, count) is not __restrict__: such a load may be moved above the wait.
-__global__ void __launch_bounds__(kStageThreads) stage_kernel(const unsigned long long* src, const int32_t* bounds, const int32_t* count,
-                                                              int n, int words, uint4* stage) {
+// One block with a thread an expert. What the kernel before writes (idx, x) is not __restrict__: such a load may be moved above
+// the wait.
+__global__ void __launch_bounds__(kMaxExperts) bring_kernel(const int32_t* idx, int rows, int used, const float* x, int hidden,
+                                                            KeptExperts k, float decay, float gain, ExpertCopies c, uint8_t* stage,
+                                                            HostShare h, unsigned long long* now) {
+    __shared__ uint32_t s_uses[kMaxExperts];
+    __shared__ int s_rows[kMaxExperts], s_side[kMaxExperts], s_taken[kMaxExperts];
+    __shared__ float s_score[kMaxExperts], s_least[kMaxExperts];
+    __shared__ unsigned long long s_slot[kMaxExperts];
     pdl_wait();
-    const int runs = count ? *count : n, pieces = (words + kStageThreads - 1) / kStageThreads;
-    int at = blockIdx.x;   // the block's next piece, counted from blob i's first
-    for (int i = 0; i < runs; ++i) {
-        if (bounds[i + 1] == bounds[i]) continue;
-        const uint4* from = reinterpret_cast<const uint4*>(src[i]);
-        uint4* to = stage + (size_t) i * words;
+    const int e = threadIdx.x, pairs = rows * used;
+    const bool in = e < k.n_expert, keeps = in && k.blobs;
+    s_uses[e] = 0;
+    s_rows[e] = s_side[e] = 0;
+    __syncthreads();
+    for (int i = e; i < pairs; i += blockDim.x) {
+        atomicAdd(&s_uses[idx[i]], (uint32_t) (kUse * powf(decay, (float) (rows - 1 - i / used)) + 0.5f));
+        atomicAdd(&s_rows[idx[i]], 1);
+    }
+    __syncthreads();
+    const unsigned long long slot = keeps ? k.blobs[e] : 0ull;
+    const float score = keeps ? k.scores[e] * powf(decay, (float) rows) + (float) s_uses[e] / kUse : 0.0f;
+    if (keeps) k.scores[e] = score;
+    s_score[e] = score;
+    // 1: chosen and without a copy, -1: a copy no row chose. The i-th of each, by the highest and the lowest score, are a pair.
+    const int n_rows = s_rows[e], side = s_side[e] = n_rows > 0 && !slot ? 1 : slot && n_rows == 0 ? -1 : 0;
+    const int wanted = __syncthreads_count(side == 1), spare = __syncthreads_count(side == -1), n = min(wanted, spare);
+    int rank = 0;
+    if (side != 0 && n > 0)
+        for (int i = 0; i < k.n_expert; ++i) {
+            if (s_side[i] != side) continue;
+            const float before = side > 0 ? s_score[i] - score : score - s_score[i];
+            rank += before > 0.0f || (before == 0.0f && i < e);
+        }
+    if (side < 0 && rank < n) {
+        s_slot[rank] = slot;
+        s_least[rank] = score;
+    }
+    __syncthreads();
+    const bool take = side > 0 && rank < n && score - s_least[rank] > gain;
+    if (side > 0 && rank < n) s_taken[rank] = take;
+    __syncthreads();
+    if (side < 0 && rank < n && s_taken[rank]) k.blobs[e] = 0ull;
+    const bool host = side > 0 && !take && h.bell && n_rows <= kHostRows, staged = side > 0 && !take && !host;
+    s_side[e] = staged;
+    const int taken = __syncthreads_count(take);
+    int at = rank;
+    unsigned long long to = slot;
+    if (take) k.blobs[e] = to = s_slot[rank];
+    if (staged) {
+        at = taken;
+        for (int i = 0; i < e; ++i) at += s_side[i];
+        to = (unsigned long long) stage + (size_t) e * k.blob;
+    }
+    if (take || staged) {
+        c.from[at] = (unsigned long long) k.home + (size_t) e * k.blob;
+        c.to[at] = to;
+    }
+    if (in) now[e] = n_rows > 0 ? to : 0ull;
+    const int copies = __syncthreads_count(take || staged);
+    if (e == 0) *c.n = copies;
+    if (!__syncthreads_or(host)) return;
+    for (int i = e; i < pairs; i += blockDim.x) h.experts[i] = now[idx[i]] ? -1 : idx[i];
+    constexpr int kAhead = 4;   // loads a thread has in flight
+    const int words = rows * hidden / 4;
+    for (int i = e; i < words; i += kAhead * blockDim.x) {
+        uint4 v[kAhead];
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j)
+            if (i + j * (int) blockDim.x < words) v[j] = reinterpret_cast<const uint4*>(x)[i + j * blockDim.x];
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j)
+            if (i + j * (int) blockDim.x < words) reinterpret_cast<uint4*>(h.x)[i + j * blockDim.x] = v[j];
+    }
+    if (e == 0) {
+        h.bell->home = k.home;
+        h.bell->pairs = (uint32_t) pairs;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (e == 0) doorbell_store_release(&h.bell->ring, ++*h.rings);
+}
+
+// The copies in pieces of one load a thread, dealt out in turn over the grid whatever the copies' number.
+__global__ void __launch_bounds__(kCopyThreads) copy_kernel(ExpertCopies c, int words) {
+    pdl_wait();
+    const int n = *c.n, pieces = (words + kCopyThreads - 1) / kCopyThreads;
+    int at = blockIdx.x;   // the block's next piece, counted from copy i's first
+    for (int i = 0; i < n; ++i) {
+        const uint4* from = reinterpret_cast<const uint4*>(c.from[i]);
+        uint4* to = reinterpret_cast<uint4*>(c.to[i]);
         for (; at < pieces; at += gridDim.x) {
-            const int w = at * kStageThreads + threadIdx.x;
+            const int w = at * kCopyThreads + threadIdx.x;
             if (w < words) to[w] = from[w];
         }
         at -= pieces;
     }
+}
+
+__device__ __forceinline__ void store_y(float* y, size_t i, float4 v) { *reinterpret_cast<float4*>(y + i) = v; }
+__device__ __forceinline__ void store_y(__half* y, size_t i, float4 v) {
+    __half2* at = reinterpret_cast<__half2*>(y + i);
+    at[0] = __floats2half2_rn(v.x, v.y);
+    at[1] = __floats2half2_rn(v.z, v.w);
+}
+
+// A block a pair, each waiting for the host by itself.
+template <typename Y>
+__global__ void __launch_bounds__(256) take_kernel(const int32_t* idx, const unsigned long long* now, HostShare h, Y* y, int hidden) {
+    pdl_wait();
+    const int p = blockIdx.x;
+    if (now[idx[p]]) return;
+    __shared__ bool ready;
+    if (threadIdx.x == 0) ready = doorbell_spin(&h.bell->done, *h.rings, &h.bell->abort, 8);
+    __syncthreads();
+    if (!ready) return;
+    constexpr int kAhead = 2;
+    const float4* from = reinterpret_cast<const float4*>(h.y + (size_t) p * hidden);
+    for (int c = threadIdx.x; c < hidden / 4; c += kAhead * blockDim.x) {
+        float4 v[kAhead];
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j)
+            if (c + j * (int) blockDim.x < hidden / 4) v[j] = __ldcv(from + c + j * blockDim.x);
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j)
+            if (c + j * (int) blockDim.x < hidden / 4) store_y(y, (size_t) p * hidden + (size_t) (c + j * blockDim.x) * 4, v[j]);
+    }
+}
+
+// One thread waits for the host, so that many pairs' blocks do not all read its word.
+__global__ void await_kernel(HostShare h) {
+    pdl_wait();
+    doorbell_spin(&h.bell->done, *h.rings, &h.bell->abort, 8);
 }
 
 // logits[t][r] = x_t . w_r for the router's rows: a warp a row, its weights in registers while it walks the tokens
@@ -223,27 +344,52 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
     check("moe top_k");
 }
 
-void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream) {
+void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream,
+           const unsigned long long* blobs) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts || (size_t) T * n_used > 32768) {
         basalt::log::error("basalt", "moe group: %d experts, %d pairs", n_expert, T * n_used);
         std::abort();
     }
-    group_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(idx, T * n_used, n_used, n_expert, bounds, tok, dst, exp);
+    group_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(idx, T * n_used, n_used, n_expert, blobs, bounds, tok, dst, exp);
     check("moe group");
 }
 
-void stage_experts(const unsigned long long* src, const int32_t* bounds, const int32_t* count, int n, size_t bytes, uint8_t* stage,
-                   void* stream) {
-    if (n <= 0) return;
-    if (bytes % sizeof(uint4) != 0 || (uintptr_t) stage % sizeof(uint4) != 0) {
-        basalt::log::error("basalt", "moe stage_experts: blobs of %zu bytes at %p (whole 16-byte words)", bytes, (void*) stage);
+void bring_experts(const int32_t* idx, int rows, int used, const float* x, int hidden, const KeptExperts& k, const ExpertCopies& c,
+                   uint8_t* stage, const HostShare& h, unsigned long long* now, void* stream) {
+    if (rows <= 0) return;
+    if (k.n_expert > kMaxExperts || k.blob % sizeof(uint4) != 0 || (uintptr_t) stage % sizeof(uint4) != 0) {
+        basalt::log::error("basalt", "moe bring_experts: %d experts of %zu bytes to %p (at most %d, whole 16-byte words)", k.n_expert,
+                           k.blob, (void*) stage, kMaxExperts);
         std::abort();
     }
-    launch_pdl(stage_kernel, dim3(kStageBlocks), dim3(kStageThreads), 0, (cudaStream_t) stream, src, bounds, count, n,
-               (int) (bytes / sizeof(uint4)), reinterpret_cast<uint4*>(stage));
-    check("moe stage_experts");
+    const bool shares = h.bell != nullptr;
+    launch_pdl(bring_kernel, dim3(1), dim3(k.n_expert <= 256 ? 256 : kMaxExperts), 0, (cudaStream_t) stream, idx, rows, used, x, hidden, k,
+               exp2f(-1.0f / (shares ? kShareRows : kKeepRows)), shares ? kShareGain : -INFINITY, c, stage,
+               rows <= h.rows ? h : HostShare{}, now);
+    check("moe bring_experts");
+    launch_pdl(copy_kernel, dim3(kCopyBlocks), dim3(kCopyThreads), 0, (cudaStream_t) stream, c, (int) (k.blob / sizeof(uint4)));
+    check("moe bring_experts/copy");
     pdl_state().plain = pdl_state().on ? 1 : 0;
+}
+
+namespace {
+template <typename Y>
+void take(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, Y* y, int hidden, void* stream) {
+    if (rows <= 0) return;
+    if (rows > 1) launch_pdl(await_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, h);
+    launch_pdl(take_kernel<Y>, dim3(rows * used), dim3(256), 0, (cudaStream_t) stream, idx, now, h, y, hidden);
+    check("moe take_shared");
+}
+}  // namespace
+
+void take_shared(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, float* y, int hidden,
+                 void* stream) {
+    take(idx, rows, used, now, h, y, hidden, stream);
+}
+void take_shared_f16(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, uint16_t* y, int hidden,
+                     void* stream) {
+    take(idx, rows, used, now, h, reinterpret_cast<__half*>(y), hidden, stream);
 }
 
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,

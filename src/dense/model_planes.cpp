@@ -159,24 +159,32 @@ bool decode_drafter(Model& m, std::string& err) {
 // decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
 // models read the weights as they are.
 bool decode_planes(Model& m, std::string& err) {
-    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans, and their stage's
+    if (m.g.moe_experts > 0) {   // where the card holds each layer's experts, for the products' plans; the slots start with the first ones
         const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
-        auto table = [&](const uint8_t* blobs, const unsigned long long*& at) {
+        auto table = [&](Layer& L) {
+            const uint8_t* blobs = L.experts_mapped ? L.expert_slots : L.experts;
             if (!blobs) return true;
-            std::vector<unsigned long long> t(E);
-            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (blobs + e * blob);
+            const size_t held = L.experts_mapped ? (size_t) L.n_slots : E;
+            std::vector<unsigned long long> t(expert_table_bytes(m.g) / 8);   // the addresses, then the scores
+            for (size_t e = 0; e < held; ++e) t[e] = (unsigned long long) (uintptr_t) (blobs + e * blob);
             void* p = nullptr;
-            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+            const size_t bytes = t.size() * 8;
+            if (cudaMalloc(&p, bytes) != cudaSuccess || cudaMemcpy(p, t.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (p) cudaFree(p);
                 return false;
             }
             m.owned.push_back(p);
-            at = (const unsigned long long*) p;
+            L.expert_blobs = (unsigned long long*) p;
+            if (!L.experts_mapped) return true;
+            L.expert_scores = (float*) (L.expert_blobs + E);
+            m.drafter_steps.push_back([to = L.expert_slots, from = L.experts, n = held * blob](void*) {
+                return basalt::core::device_copy(to, from, n, cudaMemcpyDefault) == cudaSuccess;
+            });
             return true;
         };
-        bool ok = table(m.wmoe.stage, m.wmoe.places);
-        for (Layer& L : m.w.layers) ok = ok && table(L.experts, L.expert_blobs);
-        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer.experts, m.w.mtp.layer.expert_blobs);
+        bool ok = true;
+        for (Layer& L : m.w.layers) ok = ok && table(L);
+        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer);
         if (!ok) {
             err = m.o.arch + ": out of device memory for the experts' tables";
             return false;

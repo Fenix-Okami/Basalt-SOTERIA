@@ -120,14 +120,17 @@ the reciprocal global scale in FP32. BF16 dense projections use Q8_0 and the out
 uses FP8 rows. The source has no MTP tensors. The 40-layer model routes to eight of 256
 experts per token. Its vocabulary has 248,168 entries.
 
-The 19.58 GiB pack exceeds a 16 GiB card's capacity. Basalt places as many whole layers of
-routed experts as fit after reserving session memory, then uses page-locked system RAM for
-the remainder. For a layer in RAM, the GPU first copies the experts its tokens chose over PCIe
-into a buffer that holds one layer's experts, then computes from there. The placement is chosen
-once, from the memory that is free when the model loads. On an RTX 5070 Ti with nothing else
-running, 18 of the 40 layers fit for text, 10 for a live voice session and 7 for one with video,
-because the media components and the longer context take their share. Leave RAM for the
-embedding, media components and buffers as well.
+The 19.58 GiB pack exceeds a 16 GiB card's capacity. Basalt then keeps all routed experts in
+page-locked RAM (16.9 GiB) and copies of each layer's most used ones in the VRAM left beside
+session memory. When a token chooses an expert that VRAM lacks, the GPU copies it over PCIe in
+place of a less used one.
+
+How many fit is decided once, from the memory that is free when the model loads. On an RTX 5070 Ti
+with nothing else running, about 110 of each layer's 256 experts fit for text, 60 for a live voice
+session and 40 for one with video, because the media components and the longer context take their
+share. This placement needs about 23 GiB of free RAM. Windows lets a GPU map only about half of the
+RAM, so a PC with Windows needs 48 GB in all. With less, or with several sessions at once, Basalt
+places as many whole layers of experts in VRAM as fit and copies the others' experts for each use.
 
 ## Verify
 

@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -122,10 +123,11 @@ struct MoeScratch {
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
-    // with a layer's experts in mapped RAM: room on the card for a layer's blobs, where the ones a call uses are copied before its
-    // products read them, and the address of each place [experts] (a window's: its group g lies at place g)
+    // with a layer's experts in mapped RAM (kernels::moe::bring_experts): room on the card for a layer's blobs, a call's copies,
+    // and each expert's address for the call [experts]
     uint8_t* stage = nullptr;
-    const unsigned long long* places = nullptr;
+    kernels::moe::ExpertCopies copies;
+    unsigned long long* now = nullptr;
 };
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
@@ -219,7 +221,8 @@ public:
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
-    std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
+    // what is made once the weights have landed (attach_drafter): bd_dec's forms, the Q8 plane copies, the experts' slots
+    std::vector<std::function<bool(void*)>> drafter_steps;
     size_t drafter_tmp = 0;                      // the scratch they go through
     void* enc_arena = nullptr;
     size_t enc_bytes = 0;
