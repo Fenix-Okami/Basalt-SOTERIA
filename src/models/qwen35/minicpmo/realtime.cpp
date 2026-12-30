@@ -5,12 +5,13 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "dense/session_internal.hpp"
 
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -19,12 +20,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <vector>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace basalt::minicpmo {
 namespace {
@@ -103,16 +98,8 @@ struct Input {
 
 void open_stream() {
     // Keep OpenBMB's stdout diagnostics off the PCM pipe.
-    std::fflush(stdout);
-#ifdef _WIN32
-    _setmode(_fileno(stdin), _O_BINARY);
-    wire = _fdopen(_dup(_fileno(stdout)), "wb");
-    if (!wire || _setmode(_fileno(wire), _O_BINARY) == -1 || _dup2(_fileno(stderr), _fileno(stdout)) < 0)
-        throw std::runtime_error("cannot open duplex pipe");
-#else
-    wire = fdopen(dup(STDOUT_FILENO), "wb");
-    if (!wire || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) throw std::runtime_error("cannot open duplex pipe");
-#endif
+    wire = platform::take_stdout();
+    if (!wire) throw std::runtime_error("cannot open duplex pipe");
 }
 
 void converse(dense::Session& session, program::Tokenizer& tok, Media& media,

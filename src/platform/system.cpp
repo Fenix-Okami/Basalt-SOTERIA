@@ -289,6 +289,14 @@ void set_stdio_binary() {
     _setmode(_fileno(stderr), _O_BINARY);
 }
 
+std::FILE* take_stdout() {
+    std::fflush(stdout);
+    const int fd = _dup(1);
+    std::FILE* out = fd < 0 ? nullptr : _fdopen(fd, "wb");
+    const bool ok = out && _setmode(_fileno(out), _O_BINARY) != -1 && _setmode(0, _O_BINARY) != -1 && _dup2(2, 1) == 0;
+    return ok ? out : nullptr;
+}
+
 std::string meminfo_path() { return std::string(); }
 std::string arcstats_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
@@ -403,6 +411,13 @@ void StayAwake::release() noexcept { handle_ = nullptr; }
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
 void set_stdio_binary() {}
+
+std::FILE* take_stdout() {
+    std::fflush(stdout);
+    const int fd = dup(STDOUT_FILENO);
+    std::FILE* out = fd < 0 ? nullptr : fdopen(fd, "wb");
+    return out && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0 ? out : nullptr;
+}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string arcstats_path() { return "/proc/spl/kstat/zfs/arcstats"; }
