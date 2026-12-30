@@ -1,5 +1,6 @@
 // One turn through Basalt with optional OpenBMB audio, vision and speech components.
 #include "media.hpp"
+#include "realtime.hpp"
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
@@ -20,6 +21,7 @@ constexpr int kContext = 2048;
 
 struct Options {
     std::string model, media_dir, prompt, audio, image, speak;
+    std::string duplex;
     int max_new = 128;
 };
 
@@ -35,6 +37,7 @@ Options parse(int argc, char** argv) {
         else if (key == "--audio") o.audio = value;
         else if (key == "--image") o.image = value;
         else if (key == "--speak") o.speak = value;
+        else if (key == "--duplex") o.duplex = value;
         else if (key == "--max-new") {
             const auto end = value.data() + value.size();
             const auto result = std::from_chars(value.data(), end, o.max_new);
@@ -43,6 +46,12 @@ Options parse(int argc, char** argv) {
         } else throw std::runtime_error("unknown option " + key);
     }
     if (o.model.empty()) throw std::runtime_error("--model is required");
+    if (!o.duplex.empty()) {
+        if ((o.duplex != "audio" && o.duplex != "omni") || o.media_dir.empty() ||
+            !o.audio.empty() || !o.image.empty() || !o.speak.empty() || !o.prompt.empty())
+            throw std::runtime_error("--duplex audio|omni needs --media-dir and the local realtime bridge");
+        return o;
+    }
     if (o.prompt.empty() && o.audio.empty() && o.image.empty()) throw std::runtime_error("no input");
     if (o.media_dir.empty() && (!o.speak.empty() || !o.audio.empty() || !o.image.empty()))
         throw std::runtime_error("--media-dir is required for media");
@@ -80,20 +89,29 @@ void run(const Options& o, const fs::path& reference) {
     core::ModelFile pack;  // owns the virtual GGUF view for the lifetime of the model
     open_pack(o.model, pack, tok);
 
-    const bool speech = !o.speak.empty();
+    const bool live = !o.duplex.empty();
+    if (live) open_stream();
+    const bool speech = !o.speak.empty() || live;
     std::unique_ptr<Media> media;
     if (speech && !fs::is_regular_file(reference)) throw std::runtime_error("missing " + reference.string());
     if (speech || !o.audio.empty() || !o.image.empty())
-        media = std::make_unique<Media>(o.media_dir, !o.image.empty(), speech);
+        media = std::make_unique<Media>(o.media_dir, !o.image.empty() || o.duplex == "omni", speech, live);
 
     model::LoadRequest req;
     req.paths = {o.model};
-    req.max_context = kContext;
+    req.max_context = live ? kLiveContext : kContext;
     req.kv = "fp16";
     model::Started started;
+    if (live) {
+        // A different workload can start while the CPU media components are loading.
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < (size_t(10) << 30))
+            throw std::runtime_error("GPU memory in use, retry when the card is free");
+    }
     check(adapter->start(req, started));
     auto& session = dynamic_cast<dense::Session&>(*started.sessions.at(0));
     check(session.prepare());
+    if (live) return converse(session, tok, *media, o.model, reference.string());
 
     int64_t pos = 0;
     std::vector<int32_t> pending;
@@ -199,7 +217,8 @@ void run(const Options& o, const fs::path& reference) {
 int main(int argc, char** argv) {
     if (argc == 1 || std::string_view(argv[1]) == "--help") {
         std::puts("basalt-minicpmo --model PACK [--prompt TEXT] [--max-new N]\n"
-                  "                [--media-dir GGUF_DIR] [--image PHOTO] [--audio WAV] [--speak OUTPUT.wav]");
+                  "                [--media-dir GGUF_DIR] [--image PHOTO] [--audio WAV] [--speak OUTPUT.wav]\n"
+                  "                [--duplex audio|omni (binary protocol for the local bridge)]");
         return argc == 1 ? 2 : 0;
     }
     try {

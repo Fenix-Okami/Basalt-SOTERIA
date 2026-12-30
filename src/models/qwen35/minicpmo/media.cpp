@@ -34,7 +34,7 @@ struct Media::State {
     }
 };
 
-Media::Media(const std::string& directory, bool vision, bool speech) : state_(std::make_unique<State>()) {
+Media::Media(const std::string& directory, bool vision, bool speech, bool duplex) : state_(std::make_unique<State>()) {
     State& s = *state_;
     llama_backend_init();
     const auto dir = fs::absolute(directory);
@@ -61,11 +61,45 @@ Media::Media(const std::string& directory, bool vision, bool speech) : state_(st
         for (auto f : {"encoder", "flow_extra", "flow_matching", "causal_hift", "prompt_cache"})
             component(std::string("token2wav-gguf/") + f + ".gguf");
     }
-    s.ctx.reset(omni_media_init(&p, kWidth, speech, s.work.generic_string()));
+    s.ctx.reset(duplex ? omni_media_duplex(&p, kWidth, s.work.generic_string())
+                       : omni_media_init(&p, kWidth, speech, s.work.generic_string()));
     if (!s.ctx || s.ctx->ctx_llama || s.ctx->model) throw std::runtime_error("media-only initialization failed");
 }
 
 Media::~Media() = default;
+
+std::vector<float> Media::reference(const std::string& file) {
+    auto& s = *state_;
+    std::vector<float> pcm, rows;
+    if (!omni_decode_audio_file_to_pcm(file.c_str(), pcm) ||
+        audition_offline_encode_chunked(s.ctx->ctx_audio, s.params.cpuparams.n_threads, pcm.data(), pcm.size(), rows) <= 0)
+        throw std::runtime_error("cannot encode the duplex reference voice");
+    audition_stream_reset(s.ctx->ctx_audio);
+    return rows;
+}
+
+std::vector<float> Media::listen(const std::vector<float>& pcm) {
+    auto& s = *state_;
+    std::vector<float> rows;
+    if (audition_stream_encode(s.ctx->ctx_audio, s.params.cpuparams.n_threads, pcm.data(), pcm.size(), rows) <= 0)
+        throw std::runtime_error("streaming audio encoder needs one second at 16 kHz");
+    return rows;
+}
+
+std::vector<std::vector<float>> Media::frame(const std::vector<uint8_t>& jpeg) {
+    std::vector<std::vector<float>> chunks;
+    if (!omni_media_frame(state_->ctx.get(), jpeg, chunks) || chunks.empty())
+        throw std::runtime_error("video frame encoding failed");
+    return chunks;
+}
+
+void Media::on_audio(AudioCallback callback) { state_->ctx->duplex_unit_cb = callback; }
+void Media::interrupt() { omni_abort_audio(state_->ctx.get()); }
+
+void Media::unit(int index, const std::vector<int32_t>& ids, const std::vector<float>& hidden, bool final) {
+    if (!omni_media_unit(state_->ctx.get(), index, ids, hidden, kWidth, final))
+        throw std::runtime_error("cannot queue speech unit");
+}
 
 std::vector<float> Media::audio(const std::string& file) {
     auto& s = *state_;

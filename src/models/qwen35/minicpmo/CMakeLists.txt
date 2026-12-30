@@ -1,5 +1,5 @@
 # The language model stays in Basalt. Only the media encoders, speech decoder and vocoder use OpenBMB.
-file(STRINGS "${BASALT_MINICPM_OMNI}/tools/omni/omni.h" media_init REGEX "omni_media_init")
+file(STRINGS "${BASALT_MINICPM_OMNI}/tools/omni/omni.h" media_init REGEX "omni_media_duplex")
 if(NOT media_init)
   message(FATAL_ERROR "Apply src/models/qwen35/minicpmo/openbmb.patch to the pinned OpenBMB source first")
 endif()
@@ -28,7 +28,7 @@ target_link_libraries(minicpmo-media PRIVATE omni)
 if(UNIX AND NOT APPLE)
   target_link_options(minicpmo-media PRIVATE -Wl,--exclude-libs,ALL)
 endif()
-add_executable(basalt-minicpmo main.cpp)
+add_executable(basalt-minicpmo main.cpp realtime.cpp)
 basalt_ship_to_bin(basalt-minicpmo)
 add_custom_command(TARGET basalt-minicpmo POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different

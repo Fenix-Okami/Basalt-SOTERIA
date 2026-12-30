@@ -74,7 +74,7 @@ index fbd62b4..1360f36 100644
              omni-ios.h
              tts-condition-graph.cpp
 diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
-index 5abce0f..75af736 100644
+index 5abce0f..ee3065a 100644
 --- a/tools/omni/omni.cpp
 +++ b/tools/omni/omni.cpp
 @@ -6425,5 +6425,6 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
@@ -173,7 +173,7 @@ index 5abce0f..75af736 100644
 +                if (ctx_omni->ctx_llama) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
  #endif
                  // Python: end_of_turn = last_id in turn_terminator_token_ids
-@@ -16067,4 +16075,35 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
+@@ -16067,4 +16075,68 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
  }
  
 +// Media-only sessions use an external language model. No LLM weights, KV cache or sampler are created.
@@ -186,6 +186,39 @@ index 5abce0f..75af736 100644
 +bool omni_media_image(omni_context * ctx, const std::string & path, std::vector<std::vector<float>> & chunks) {
 +    return ctx->ctx_vision && omni_image_embed_make_chunks_ex(ctx->ctx_vision, ctx->params->cpuparams.n_threads,
 +                                                             path, chunks, nullptr);
++}
++
++omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir) {
++    auto * ctx = omni_init_impl(params, params->vpm_model.empty() ? 1 : 2, true, params->tts_bin_dir,
++                               0, "cpu", true, nullptr, nullptr, nullptr,
++                               output_dir, omni::OmniVersion::O5, false, "", 0, hidden);
++    if (ctx) {
++        if (ctx->ctx_vision) vision_set_max_slice_nums(ctx->ctx_vision, 1);
++        ctx->stream_decode_start_time = std::chrono::high_resolution_clock::now();
++        ctx->tts_thread_running = ctx->t2w_thread_running = true;
++        ctx->tts_thread = std::thread(tts_thread_func_duplex_o5, ctx, params);
++        ctx->t2w_thread = std::thread(t2w_thread_func, ctx, params);
++    }
++    return ctx;
++}
++
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks) {
++    return ctx->ctx_vision && omni_image_embed_make_chunks_ex(ctx->ctx_vision, ctx->params->cpuparams.n_threads,
++                                                             "", chunks, nullptr, &jpeg);
++}
++
++bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
++                     const std::vector<float> & hidden, int width, bool final) {
++    if (!ctx->duplex_mode || ctx->ctx_llama || hidden.size() != ids.size() * width) return false;
++    auto item = std::make_unique<LLMOut>();
++    item->audio_generation = ctx->tts_thread_info->audio_generation.load();
++    item->token_ids = ids;
++    item->hidden_states = hidden;
++    item->n_embd = width;
++    item->round_idx = frame;
++    item->llm_finish = true;
++    item->is_end_of_turn = final;
++    return enqueue_tts(ctx, std::move(item));
 +}
 +
 +bool omni_media_speak(omni_context * ctx, const std::string & text, const std::vector<int32_t> & ids,
@@ -210,7 +243,7 @@ index 5abce0f..75af736 100644
  bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
                                   int max_wait_ms,
 diff --git a/tools/omni/omni.h b/tools/omni/omni.h
-index 1e9f65f..449ef54 100644
+index 1e9f65f..3c80f37 100644
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -15,4 +15,6 @@
@@ -236,10 +269,14 @@ index 1e9f65f..449ef54 100644
 +    return best.empty() ? canonical : dir + "/" + best;
  #else
      return canonical;
-@@ -1192,4 +1205,9 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
+@@ -1192,4 +1205,13 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
  
  
 +omni_context * omni_media_init(common_params * params, int hidden, bool speech, const std::string & output_dir);
++omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir);
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks);
++bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
++                     const std::vector<float> & hidden, int width, bool final);
 +bool omni_media_image(omni_context * ctx, const std::string & path, std::vector<std::vector<float>> & chunks);
 +bool omni_media_speak(omni_context * ctx, const std::string & text, const std::vector<int32_t> & ids,
 +                      const std::vector<float> & hidden, int width);
