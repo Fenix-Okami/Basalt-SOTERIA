@@ -74,9 +74,18 @@ index fbd62b4..1360f36 100644
              omni-ios.h
              tts-condition-graph.cpp
 diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
-index 5abce0f..ee3065a 100644
+index 5abce0f..22997f4 100644
 --- a/tools/omni/omni.cpp
 +++ b/tools/omni/omni.cpp
+@@ -6151,6 +6151,6 @@ void print_with_timestamp(const char* format, ...)
+     static std::mutex print_mtx;
+     std::lock_guard<std::mutex> lk(print_mtx);
+-    std::fwrite(line, 1, (size_t) len, stdout);
+-    std::fflush(stdout);
++    std::fwrite(line, 1, (size_t) len, stderr);
++    std::fflush(stderr);
+ }
+ 
 @@ -6425,5 +6425,6 @@ static struct omni_context * omni_init_impl(struct common_params * params, int m
                                              omni::OmniVersion version_request,
                                              bool fc_mode,
@@ -161,6 +170,13 @@ index 5abce0f..ee3065a 100644
 +        if (!ctx->ctx_llama) return tid >= 0 && tid < 248044;
          if (ctx->duplex_mode && tid == ctx->special_token_turn_eos && tid >= 0) {
              return true;
+@@ -8813,5 +8823,5 @@ void tts_thread_func_duplex_o5(struct omni_context * ctx_omni, common_params * p
+     std::mt19937 rng(params->sampling.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params->sampling.seed);
+     const char * retry_env = std::getenv("OMNI_TTS_RETRY_FIRST");
+-    const bool retry_first = retry_env && !std::strcmp(retry_env, "1");
++    const bool retry_first = !ctx_omni->ctx_llama || (retry_env && !std::strcmp(retry_env, "1"));
+     int first_pending = -1;
+     int n_past_tts = 0;   // Python tts_text_start_pos: 0 exactly at the start of a speaking turn
 @@ -10257,9 +10267,7 @@ void tts_thread_func(struct omni_context * ctx_omni, common_params *params) {
                  print_with_timestamp("TTS: finished processing all chunks\n");
                  
@@ -173,13 +189,21 @@ index 5abce0f..ee3065a 100644
 +                if (ctx_omni->ctx_llama) merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
  #endif
                  // Python: end_of_turn = last_id in turn_terminator_token_ids
-@@ -16067,4 +16075,68 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
+@@ -11685,5 +11693,6 @@ static void t2w_thread_func_o5(omni_context * ctx) {
+                 }
+             }
+-            new_turn = event->is_final;
++            // Reset now: this reloads the prompt cache, and the next reply's first sound would wait for it.
++            new_turn = event->is_final && !(ctx->duplex_mode && session.begin_turn());
+         }
+         if (ctx->unit_timing_cb) {
+@@ -16067,4 +16076,75 @@ bool omni_duplex_wait_next_frame(struct omni_context * ctx_omni,
  }
  
 +// Media-only sessions use an external language model. No LLM weights, KV cache or sampler are created.
 +omni_context * omni_media_init(common_params * params, int hidden, bool speech, const std::string & output_dir) {
 +    return omni_init_impl(params, params->vpm_model.empty() ? 1 : 2, speech, params->tts_bin_dir,
-+                          0, "cpu", false, nullptr, nullptr, nullptr,
++                          99, "gpu:0", false, nullptr, nullptr, nullptr,
 +                          output_dir, omni::OmniVersion::O5, false, "", 0, hidden);
 +}
 +
@@ -190,7 +214,7 @@ index 5abce0f..ee3065a 100644
 +
 +omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir) {
 +    auto * ctx = omni_init_impl(params, params->vpm_model.empty() ? 1 : 2, true, params->tts_bin_dir,
-+                               0, "cpu", true, nullptr, nullptr, nullptr,
++                               99, "gpu:0", true, nullptr, nullptr, nullptr,
 +                               output_dir, omni::OmniVersion::O5, false, "", 0, hidden);
 +    if (ctx) {
 +        if (ctx->ctx_vision) vision_set_max_slice_nums(ctx->ctx_vision, 1);
@@ -202,14 +226,21 @@ index 5abce0f..ee3065a 100644
 +    return ctx;
 +}
 +
-+bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks) {
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks,
++                      std::vector<std::pair<int, int>> & grids) {
 +    return ctx->ctx_vision && omni_image_embed_make_chunks_ex(ctx->ctx_vision, ctx->params->cpuparams.n_threads,
-+                                                             "", chunks, nullptr, &jpeg);
++                                                             "", chunks, &grids, &jpeg);
 +}
 +
 +bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
 +                     const std::vector<float> & hidden, int width, bool final) {
 +    if (!ctx->duplex_mode || ctx->ctx_llama || hidden.size() != ids.size() * width) return false;
++    {
++        // A reply may follow an interruption at once: let the vocoder finish clearing the old one.
++        auto & info = *ctx->t2w_thread_info;
++        std::unique_lock<std::mutex> lock(info.mtx);
++        info.cv.wait_for(lock, std::chrono::seconds(2), [&] { return !ctx->break_event.load(); });
++    }
 +    auto item = std::make_unique<LLMOut>();
 +    item->audio_generation = ctx->tts_thread_info->audio_generation.load();
 +    item->token_ids = ids;
@@ -243,7 +274,7 @@ index 5abce0f..ee3065a 100644
  bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
                                   int max_wait_ms,
 diff --git a/tools/omni/omni.h b/tools/omni/omni.h
-index 1e9f65f..3c80f37 100644
+index 1e9f65f..f769d85 100644
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -15,4 +15,6 @@
@@ -269,12 +300,14 @@ index 1e9f65f..3c80f37 100644
 +    return best.empty() ? canonical : dir + "/" + best;
  #else
      return canonical;
-@@ -1192,4 +1205,13 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
+@@ -1192,4 +1205,15 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
  
  
 +omni_context * omni_media_init(common_params * params, int hidden, bool speech, const std::string & output_dir);
 +omni_context * omni_media_duplex(common_params * params, int hidden, const std::string & output_dir);
-+bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks);
++// grids: one {rows, columns} per chunk, then the slice layout.
++bool omni_media_frame(omni_context * ctx, const std::vector<uint8_t> & jpeg, std::vector<std::vector<float>> & chunks,
++                      std::vector<std::pair<int, int>> & grids);
 +bool omni_media_unit(omni_context * ctx, int frame, const std::vector<int32_t> & ids,
 +                     const std::vector<float> & hidden, int width, bool final);
 +bool omni_media_image(omni_context * ctx, const std::string & path, std::vector<std::vector<float>> & chunks);

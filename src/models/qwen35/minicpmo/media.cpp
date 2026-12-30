@@ -86,15 +86,19 @@ std::vector<float> Media::listen(const std::vector<float>& pcm) {
     return rows;
 }
 
-std::vector<std::vector<float>> Media::frame(const std::vector<uint8_t>& jpeg) {
+Picture Media::frame(const std::vector<uint8_t>& jpeg) {
     std::vector<std::vector<float>> chunks;
-    if (!omni_media_frame(state_->ctx.get(), jpeg, chunks) || chunks.empty())
+    std::vector<std::pair<int, int>> grids;
+    // a live session never slices a frame
+    if (!omni_media_frame(state_->ctx.get(), jpeg, chunks, grids) || chunks.size() != 1 || chunks[0].empty() ||
+        chunks[0].size() != (size_t) grids[0].first * grids[0].second * kWidth)
         throw std::runtime_error("video frame encoding failed");
-    return chunks;
+    return {std::move(chunks[0]), grids[0].second, grids[0].first};
 }
 
 void Media::on_audio(AudioCallback callback) { state_->ctx->duplex_unit_cb = callback; }
 void Media::interrupt() { omni_abort_audio(state_->ctx.get()); }
+bool Media::failed() const { return state_->ctx->audio_failed; }
 
 void Media::unit(int index, const std::vector<int32_t>& ids, const std::vector<float>& hidden, bool final) {
     if (!omni_media_unit(state_->ctx.get(), index, ids, hidden, kWidth, final))

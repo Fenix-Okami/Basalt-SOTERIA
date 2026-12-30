@@ -103,9 +103,9 @@ void run(const Options& o, const fs::path& reference) {
     req.kv = "fp16";
     model::Started started;
     if (live) {
-        // A different workload can start while the CPU media components are loading.
+        // A different workload can start while the media components are loading.
         size_t free = 0, total = 0;
-        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < (size_t(10) << 30))
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < (size_t(7) << 30))
             throw std::runtime_error("GPU memory in use, retry when the card is free");
     }
     check(adapter->start(req, started));
@@ -202,7 +202,7 @@ void run(const Options& o, const fs::path& reference) {
     }
     if (ids.empty()) throw std::runtime_error("no reply tokens");
     if (speech) {
-        // The vocoder only needs the copied hidden states. Release VRAM before the CPU synthesis.
+        // The speech decoder only needs the copied hidden states. Release the language model's VRAM for it.
         started.sessions.clear();
         started.model.reset();
         media->speak(text, ids, hidden, o.speak);

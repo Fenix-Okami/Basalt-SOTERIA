@@ -2,8 +2,8 @@
 
 Basalt runs the language model on a Blackwell GPU using its `qwen35moe` engine. The optional
 `basalt-minicpmo` executable links OpenBMB's audio and image encoders, speech decoder,
-projector and Token2Wav vocoder on the CPU. They exchange embeddings, token IDs and hidden
-states with Basalt in the same process. Only one language model is loaded.
+projector and Token2Wav vocoder, which run on the same GPU. They exchange embeddings, token
+IDs and hidden states with Basalt in the same process. Only one language model is loaded.
 
 ## Local voice and video console
 
@@ -57,6 +57,8 @@ Follow the [Windows build prerequisites](../building.md). Run the following from
 repository root in a Visual Studio developer shell with CUDA 13 and CMake on PATH.
 Use the variables from the first example. For a fresh OpenBMB checkout, apply the
 patch once. Skip the clone, checkout and patch steps for the already patched local tree.
+The build stops at a tree with an older patch: `git -C $omni stash` puts that one aside,
+then apply the current one.
 
 ```powershell
 git clone https://github.com/OpenBMB/llama.cpp-omni.git $omni
@@ -72,7 +74,9 @@ cmake --build build --config Release --target basalt basalt-minicpmo --parallel 
 
 The [OpenBMB patch](../../src/models/qwen35/minicpmo/openbmb.patch) adds a media-only
 context and Windows build fixes. Its private library keeps the two GGML implementations
-separate. For the text server alone, leave `BASALT_MINICPM_OMNI` empty and build `basalt`.
+separate. It compiles GGML's CUDA code, which takes most of the build's time, and loads the
+CUDA toolkit's `cublas64_13.dll` when it starts, so keep the toolkit's `bin\x64` on PATH.
+For the text server alone, leave `BASALT_MINICPM_OMNI` empty and build `basalt`.
 
 ## Get the weights and convert
 
@@ -96,9 +100,11 @@ experts per token. Its vocabulary has 248,168 entries.
 The 19.58 GiB pack exceeds a 16 GiB card's capacity. Basalt places as many whole layers of
 routed experts as fit after reserving session memory, then uses page-locked system RAM for
 the remainder. For a layer in RAM, the GPU first copies the experts its tokens chose over PCIe
-into a buffer that holds one layer's experts, then computes from there. On an RTX 5070 Ti the
-combined test placed 18 layers of experts on the card and 22 in mapped RAM. Placement varies
-with free memory. Leave RAM for the embedding, media components and buffers as well.
+into a buffer that holds one layer's experts, then computes from there. The placement is chosen
+once, from the memory that is free when the model loads. On an RTX 5070 Ti with nothing else
+running, 18 of the 40 layers fit for text, 10 for a live voice session and 7 for one with video,
+because the media components and the longer context take their share. Leave RAM for the
+embedding, media components and buffers as well.
 
 ## Verify
 

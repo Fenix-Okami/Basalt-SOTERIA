@@ -11,12 +11,12 @@
 #include "basalt/program/tokenizer.hpp"
 #include "dense/session_internal.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <future>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -26,7 +26,6 @@ namespace basalt::minicpmo {
 namespace {
 using Clock = std::chrono::steady_clock;
 using Rows = std::vector<float>;
-using Frames = std::vector<Rows>;
 enum Event : uint32_t { Ready = 1, Listen, Text, Audio, Final, Done, Cut };
 constexpr float kSpeakAbove = 0.3f;   // OpenBMB's: a new reply starts when speaking is likelier than this
 constexpr size_t kUnitTokens = 18;    // a second's words at most
@@ -57,6 +56,8 @@ struct Input {
     uint64_t base;
     std::map<int32_t, Rows> cache;
     Rows rows;
+    std::vector<int32_t> places;   // each row's {t, h, w}, counted from the first
+    int32_t at = 0;                // the next text row's place
 
     Input(program::Tokenizer& tokenizer, const std::string& path) : tok(tokenizer), file(path, std::ios::binary) {
         GgufFile gg(path);
@@ -68,6 +69,7 @@ struct Input {
     void append(const Rows& values) {
         if (values.empty() || values.size() % kWidth) throw std::runtime_error("invalid duplex embedding shape");
         rows.insert(rows.end(), values.begin(), values.end());
+        for (size_t i = 0; i < values.size() / kWidth; ++i, ++at) places.insert(places.end(), {at, at, at});
     }
     void token(int32_t id) {
         auto& row = cache[id];
@@ -86,13 +88,33 @@ struct Input {
         if (!tok.encode(text, special, {}, {}, ids, error)) throw std::runtime_error(error);
         for (auto id : ids) token(id);
     }
+    // OpenBMB's places for a frame: one time for all of it, the grid counted from there, the two delimiters just outside
+    // its corners. The text goes on past its longer side.
+    void picture(const Picture& p) {
+        const int32_t corner = at;
+        size_t next = places.size();
+        text("<image>");
+        append(p.rows);
+        text("</image>");
+        const auto put = [&](int h, int w) {
+            places[next++] = corner;
+            places[next++] = corner + h;
+            places[next++] = corner + w;
+        };
+        put(-1, -1);
+        for (int i = 0; i < p.nx * p.ny; ++i) put(i / p.nx, i % p.nx);
+        put(p.ny, p.nx);
+        at = corner + std::max(p.nx, p.ny) + 1;
+    }
     void prefill(dense::Session& s, int64_t& position) {
         const auto count = rows.size() / kWidth;
         if (position + (int64_t) count + 24 > kLiveContext)
             throw std::runtime_error("duplex context full, start a new session");
-        check(s.prefill_embeddings(rows.data(), (int) count, position, {}, {}));
+        check(s.prefill_placed(rows.data(), (int) count, position, places.data(), at));
         position += (int64_t) count;
         rows.clear();
+        places.clear();
+        at = 0;
     }
 };
 }  // namespace
@@ -110,6 +132,23 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     if (length > 2048) throw std::runtime_error("duplex instructions are too long");
     std::string prompt(length, '\0');
     receive(prompt.data(), length);
+    media.on_audio([](int unit, const Rows& pcm, bool final) {
+        if (!unit) return;  // the rehearsal below
+        if (!pcm.empty()) {
+            for (float sample : pcm) {
+                if (std::isfinite(sample)) continue;
+                log::error("basalt minicpmo", "invalid speech sample");
+                std::_Exit(2);
+            }
+            emit(Audio, unit, pcm.data(), (uint32_t) (pcm.size() * sizeof(float)));
+        }
+        if (final) emit(Final, unit);
+    });
+    // The speech models' first runs are slow. Make them while the prompt is read, with a reply nobody hears.
+    const std::vector<int32_t> words(4);
+    const Rows rehearsal(words.size() * kWidth, 1.0f);
+    for (const bool final : {false, false, true}) media.unit(0, words, rehearsal, final);
+
     Input input(tok, model);
     int64_t pos = 0;
     input.text("<|im_start|>system\nStreaming Duplex Conversation! ");
@@ -118,18 +157,11 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     input.append(media.reference(reference));
     input.text("<|audio_end|><|im_end|>");
     input.prefill(session, pos);
-    media.on_audio([](int frame, const Rows& pcm, bool final) {
-        if (!pcm.empty()) {
-            for (float sample : pcm) if (!std::isfinite(sample)) std::_Exit(2);
-            emit(Audio, frame, pcm.data(), (uint32_t) (pcm.size() * sizeof(float)));
-        }
-        if (final) emit(Final, frame);
-    });
     emit(Ready, (uint32_t) pos);
 
     bool speaking = false;
+    bool opening = true;  // the first second always listens: with nothing before it, silence alone can start a reply
     Picker picker;
-    std::future<Frames> vision;
     Rows logits(tok.vocab_size());
     Rows pcm(16000);
     std::vector<uint8_t> jpeg;
@@ -143,31 +175,24 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
         for (float x : pcm) if (!std::isfinite(x) || std::abs(x) > 4) throw std::runtime_error("invalid input audio");
         jpeg.resize(size);
         receive(jpeg.data(), size);
+        if (media.failed()) throw std::runtime_error("speech synthesis failed");
         const auto start = Clock::now();
         if (cut) {
             media.interrupt();
             if (speaking) input.token(kInterrupt);
             speaking = false;
         }
-        // Keep one frame encoding in parallel with APM, LLM and TTS. Never accumulate stale camera frames.
-        if (size && !vision.valid())
-            vision = std::async(std::launch::async, [&media, bytes = std::move(jpeg)] { return media.frame(bytes); });
-        auto audio = media.listen(pcm);
         input.text("<unit>");
         int video_rows = 0;
-        if (vision.valid() && vision.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            const auto chunks = vision.get();
+        if (size) {
+            const Picture frame = media.frame(jpeg);
+            video_rows = frame.nx * frame.ny;
             input.text("<user_video_slot>");
-            for (size_t i = 0; i < chunks.size(); ++i) {
-                input.text(i ? "<slice>" : "<image>");
-                input.append(chunks[i]);
-                input.text(i ? "</slice>" : "</image>");
-                video_rows += (int) chunks[i].size() / kWidth;
-            }
+            input.picture(frame);
             input.text("</user_video_slot>");
         }
         input.text("<user_audio_slot>");
-        input.append(audio);
+        input.append(media.listen(pcm));
         input.text("</user_audio_slot>");
         const auto encoded = Clock::now();
         input.prefill(session, pos);
@@ -187,7 +212,7 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
         decode(spoken_slot);
         const float p = 1.0f / (1.0f + std::exp(logits[kListen] - logits[kSpeak]));
         int stop = kListen;
-        if (cut || !(speaking || p > kSpeakAbove)) {
+        if (cut || opening || !(speaking || p > kSpeakAbove)) {
             emit(Listen, seq);
         } else {
             decode(kSpeak);
@@ -215,11 +240,13 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
             if (!speaking) turn_units = 0;
             const bool final = ++turn_units >= 32 || stop == kListen || (!ids.empty() && ids.back() == kTurnEnd);
             speaking = !final;
-            if (stop != kListen && !ids.empty()) {
+            if (stop != kListen) {
                 if (!text.empty()) emit(Text, seq, text.data(), (uint32_t) text.size());
+                // also a second without new words: the speech decoder goes on with those it has
                 media.unit(seq, ids, hidden, final);
             }
         }
+        opening = false;
         // Close the unit in the next prefill to avoid three separate GPU launches.
         input.token(stop);
         input.text("</ai_spoken_slot></unit>");

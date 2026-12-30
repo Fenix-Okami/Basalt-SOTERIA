@@ -212,7 +212,9 @@ function play(s, data, rate) {
     s.sources.delete(source);
     if (s === current && !s.sources.size) render();
   };
-  s.playAt = Math.max(s.audio.currentTime + .025,s.playAt);
+  // Some pieces of a reply take longer to make than its first: start a little late, so that they join without a break.
+  const now = s.audio.currentTime;
+  if (s.playAt < now) s.playAt = now + .15;
   source.start(s.playAt);
   s.playAt += buffer.duration;
 }

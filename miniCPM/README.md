@@ -56,8 +56,8 @@ and it is gone when you stop the command.
 ## Setup from a fresh checkout
 
 1. Follow the [native build and weights guide](../docs/models/minicpm-o-5_5.md)
-   for both `basalt` and `basalt-minicpmo`. Use the matching revision of the OpenBMB
-   media patch, which includes `omni_media_duplex`. An older one-shot build needs a rebuild.
+   for both `basalt` and `basalt-minicpmo`. After an update, apply the current OpenBMB
+   media patch and rebuild both.
 2. Use Node.js 22.18 or newer and run `npm --prefix miniCPM ci --omit=dev`.
    The SOTERIA page is static and needs no bundler. Its fonts come from `serve/web/fonts`.
 3. Start the console. The default pack and media paths are the ones shown below,
@@ -98,14 +98,20 @@ remote API settings and context sliding are unavailable in this bridge.
 ## Live mode and tests
 
 The browser sends one second of 16 kHz mono float32 audio per input unit, with one JPEG
-when video is enabled. The native helper encodes video asynchronously and sends back
-text and 24 kHz speech. Input capture continues during playback. Sustained voice input can
-cut a reply. The server drops queued silence first when inference falls behind.
-The live context limit is 16,384 positions including media. Start a new session at the limit.
+when video is enabled. The native helper reads each second together with its own frame and
+sends back text and 24 kHz speech. Input capture continues during playback. Sustained voice
+input can cut a reply. The server drops queued silence first when inference falls behind.
+The live context limit is 16,384 positions including media, about three minutes with video.
+Start a new session at the limit.
 
-Duplex inference is experimental. The first native run on an RTX 5070 Ti produced text,
-but video lagged and the audio pipe lost synchronization. The Windows pipe now uses
-binary mode. Real-time playback and sustained video throughput still need a hardware retest.
+The model listens, decides, writes and speaks in steps of one second, so some delay is part of
+how it works: it notices the end of a question at the next step, and the first step's words are
+often too few to make a sound. The first step of a session only listens. On an RTX 5070 Ti with
+nothing else running, a step takes about 0.2 seconds with sound alone and 0.35 seconds with a
+frame, and a reply is heard a little over two seconds after the question ends. Another program
+that takes much video memory during a session makes replies stall until it gives the memory back.
+
+Duplex inference is experimental.
 
 The tests use Node's test runner and installed Chrome. They exercise a temporary loopback
 endpoint, fake browser media and in-memory native pipes, without probing the GPU or loading
