@@ -325,7 +325,9 @@ async function beginSession() {
     };
     s.analyser = s.audio.createAnalyser();
     s.analyser.fftSize = 512;
-    s.analyser.connect(s.audio.destination);
+    // The voice is soft, and a phone plays it at its call volume while the microphone is on. Even it out and raise it to about -14 LUFS.
+    s.analyser.connect(new DynamicsCompressorNode(s.audio,{threshold:-24,knee:12,ratio:6,attack:.001,release:.1}))
+      .connect(new GainNode(s.audio,{gain:1.6})).connect(s.audio.destination);
     s.mic = new AudioWorkletNode(s.capture,'minicpm-mic',{outputChannelCount:[1]});
     s.mic.port.onmessage = ({data}) => sendUnit(s,data);
     // The worklet's own output is too quiet to hear. Only the remote reply is audible.

@@ -27,6 +27,7 @@ Put `--minicpm` immediately after `serve`. This mode does not start a second tex
 * **Start session** requests microphone access and loads the local model on demand.
   Use headphones to reduce interruptions from speaker echo. The orange waveform reacts to
   both input and playback. The two buttons beside the session control mute each independently.
+  Android treats a session like a phone call: while it runs, the volume buttons set the call volume.
 * **Transcript** shows streaming assistant captions. Your turns show microphone activity
   and duration. The model protocol does not supply verbatim user captions. Download the text
   before clearing, reloading or starting another conversation. The SOTERIA page keeps
