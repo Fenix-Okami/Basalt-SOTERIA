@@ -1,5 +1,5 @@
 # The language model stays in Basalt. Only the media encoders, speech decoder and vocoder use OpenBMB.
-file(STRINGS "${BASALT_MINICPM_OMNI}/tools/omni/omni.h" patched REGEX "int>> & grids")
+file(STRINGS "${BASALT_MINICPM_OMNI}/tools/omni/omni.h" patched REGEX "std::string & voice[)]")
 if(NOT patched)
   message(FATAL_ERROR "Apply src/models/qwen35/minicpmo/openbmb.patch to the pinned OpenBMB source first")
 endif()

@@ -40,6 +40,29 @@ This is one turn per invocation, with greedy decoding, 2,048 positions including
 reply, and `--max-new 128` by default. Keep clips short. The language model releases its GPU
 allocations before speech synthesis. For live microphone input and video, use the console.
 
+## Make a voice
+
+A voice is a folder in `voices` beside the other media files. It holds `reference.wav`, the
+recording that the language model hears, and `prompt_cache.gguf`, the speech decoder's cache of
+the same recording. The command takes one with `--voice DIR`, and uses OpenBMB's default voice
+without it.
+
+`tools/convert/minicpmo_voice.py` makes a voice from 3 to 15 seconds of clean speech by one
+person who agrees to it, as WAV, FLAC or MP3. It runs on the CPU and needs OpenBMB's original
+speech weights (1.3 GB) and its Python package. Use the variables from the first example.
+
+```powershell
+hf download openbmb/MiniCPM-o-5_5 --revision 360ce87c6f5b6d88a0744d1cf1c5e267f2ca91be --local-dir "$models\voice-tools" --include "assets/token2wav_causal_vocoder/*" "assets/ref_audio_en.wav"
+uv venv --python 3.12 voice-env
+uv pip install --python voice-env torch==2.8.0 torchaudio==2.8.0 onnxruntime onnx s3tokenizer hyperpyyaml "ruamel.yaml<0.19" soundfile librosa scipy einops
+uv pip install --python voice-env --no-deps minicpmo-utils==2.0.7
+.\voice-env\Scripts\python.exe tools\convert\minicpmo_voice.py "$models\voice-tools\assets\ref_audio_en.wav" "OpenBMB English" --assets "$models\voice-tools\assets\token2wav_causal_vocoder" --omni $omni --media-dir $media
+```
+
+Use 10 to 15 seconds if you can. With a short recording, the model may open a quiet call by
+repeating the words of the recording. A longer one makes a larger cache, about 35 MB a second,
+which takes VRAM from the model.
+
 ## Serve text chat
 
 ```powershell

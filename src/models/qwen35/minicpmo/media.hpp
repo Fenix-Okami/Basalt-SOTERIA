@@ -17,7 +17,8 @@ struct Picture {
 
 class Media {
 public:
-    Media(const std::string& directory, bool vision, bool speech, bool duplex = false);
+    /// `voice`: the speech decoder's prompt cache, or empty for the default voice.
+    Media(const std::string& directory, bool vision, bool speech, bool duplex, const std::string& voice);
     ~Media();
     std::vector<float> audio(const std::string& file);
     std::vector<std::vector<float>> image(const std::string& file);

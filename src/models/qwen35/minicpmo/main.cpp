@@ -21,7 +21,7 @@ constexpr int kContext = 2048;
 
 struct Options {
     std::string model, media_dir, prompt, audio, image, speak;
-    std::string duplex;
+    std::string duplex, voice;
     int max_new = 128;
 };
 
@@ -38,6 +38,7 @@ Options parse(int argc, char** argv) {
         else if (key == "--image") o.image = value;
         else if (key == "--speak") o.speak = value;
         else if (key == "--duplex") o.duplex = value;
+        else if (key == "--voice") o.voice = value;
         else if (key == "--max-new") {
             const auto end = value.data() + value.size();
             const auto result = std::from_chars(value.data(), end, o.max_new);
@@ -46,6 +47,7 @@ Options parse(int argc, char** argv) {
         } else throw std::runtime_error("unknown option " + key);
     }
     if (o.model.empty()) throw std::runtime_error("--model is required");
+    if (!o.voice.empty() && o.duplex.empty() && o.speak.empty()) throw std::runtime_error("--voice needs --speak or --duplex");
     if (!o.duplex.empty()) {
         if ((o.duplex != "audio" && o.duplex != "omni") || o.media_dir.empty() ||
             !o.audio.empty() || !o.image.empty() || !o.speak.empty() || !o.prompt.empty())
@@ -82,7 +84,10 @@ void open_pack(const std::string& path, core::ModelFile& pack, program::Tokenize
     if (tok.vocab_size() != 248168) throw std::runtime_error("unexpected MiniCPM-o vocabulary");
 }
 
-void run(const Options& o, const fs::path& reference) {
+void run(const Options& o, const fs::path& default_reference) {
+    // A voice is a recording for the language model and the speech decoder's cache of the same recording.
+    const fs::path reference = o.voice.empty() ? default_reference : fs::path(o.voice) / "reference.wav";
+    const fs::path cache = o.voice.empty() ? fs::path() : fs::path(o.voice) / "prompt_cache.gguf";
     auto adapter = models::qwen35::make_moe_adapter();
     program::Tokenizer tok;
     tok.set_pretokenize(adapter->pretokenizer().split);
@@ -93,9 +98,11 @@ void run(const Options& o, const fs::path& reference) {
     if (live) open_stream();
     const bool speech = !o.speak.empty() || live;
     std::unique_ptr<Media> media;
-    if (speech && !fs::is_regular_file(reference)) throw std::runtime_error("missing " + reference.string());
+    for (const auto& file : {reference, cache})
+        if (speech && !file.empty() && !fs::is_regular_file(file)) throw std::runtime_error("missing " + file.string());
     if (speech || !o.audio.empty() || !o.image.empty())
-        media = std::make_unique<Media>(o.media_dir, !o.image.empty() || o.duplex == "omni", speech, live);
+        media = std::make_unique<Media>(o.media_dir, !o.image.empty() || o.duplex == "omni", speech, live,
+                                        cache.generic_string());
 
     model::LoadRequest req;
     req.paths = {o.model};
@@ -218,7 +225,7 @@ int main(int argc, char** argv) {
     if (argc == 1 || std::string_view(argv[1]) == "--help") {
         std::puts("basalt-minicpmo --model PACK [--prompt TEXT] [--max-new N]\n"
                   "                [--media-dir GGUF_DIR] [--image PHOTO] [--audio WAV] [--speak OUTPUT.wav]\n"
-                  "                [--duplex audio|omni (binary protocol for the local bridge)]");
+                  "                [--voice DIR] [--duplex audio|omni (binary protocol for the local bridge)]");
         return argc == 1 ? 2 : 0;
     }
     try {

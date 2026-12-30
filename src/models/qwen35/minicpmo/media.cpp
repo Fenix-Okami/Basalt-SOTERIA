@@ -34,7 +34,8 @@ struct Media::State {
     }
 };
 
-Media::Media(const std::string& directory, bool vision, bool speech, bool duplex) : state_(std::make_unique<State>()) {
+Media::Media(const std::string& directory, bool vision, bool speech, bool duplex, const std::string& voice)
+    : state_(std::make_unique<State>()) {
     State& s = *state_;
     llama_backend_init();
     const auto dir = fs::absolute(directory);
@@ -61,9 +62,11 @@ Media::Media(const std::string& directory, bool vision, bool speech, bool duplex
         for (auto f : {"encoder", "flow_extra", "flow_matching", "causal_hift", "prompt_cache"})
             component(std::string("token2wav-gguf/") + f + ".gguf");
     }
-    s.ctx.reset(duplex ? omni_media_duplex(&p, kWidth, s.work.generic_string())
-                       : omni_media_init(&p, kWidth, speech, s.work.generic_string()));
+    s.ctx.reset(duplex ? omni_media_duplex(&p, kWidth, s.work.generic_string(), voice)
+                       : omni_media_init(&p, kWidth, speech, s.work.generic_string(), voice));
     if (!s.ctx || s.ctx->ctx_llama || s.ctx->model) throw std::runtime_error("media-only initialization failed");
+    if (speech && !s.ctx->token2wav_initialized)
+        throw std::runtime_error("cannot load the voice" + (voice.empty() ? "" : " " + voice));
 }
 
 Media::~Media() = default;
