@@ -168,9 +168,11 @@ public:
     Result copy_logits(int row, float* out) override;
     /// Single-session decode with the normalized final hidden row used by external output heads.
     Result decode_hidden(const model::DecodeRequest& r, float* hidden);
-    /// Dedicate the session and its unused prompt workspace to one-row feature windows.
+    /// Dedicate the session to one-row feature windows.
     Result prepare_features();
     Result features(const FeatureRows& rows);
+    /// Experts copied from host memory to the card since prepare_features (Layer::expert_slots).
+    Result expert_copies(uint64_t& n);
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
