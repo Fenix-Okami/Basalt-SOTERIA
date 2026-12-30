@@ -30,6 +30,7 @@ const states = {
   unknown:['GPU unavailable','GPU unavailable','Check that nvidia-smi can see your GPU.'],
   missing:['Setup required','Model files missing','Check the paths in miniCPM/README.md.'],
   offline:['Disconnected','Server disconnected','Waiting for the local Basalt server.'],
+  insecure:['HTTPS needed','Open this page over HTTPS','Browsers allow the microphone and camera only over HTTPS, or at 127.0.0.1 on the computer that runs Basalt.'],
 };
 
 function buttonIcon(button, icon, label) {
@@ -74,6 +75,7 @@ async function health() {
     const response = await fetch('/health', {signal:AbortSignal.timeout(5000)});
     if (!response.ok) throw Error();
     gpu = await response.json();
+    if (!isSecureContext) gpu.state = 'insecure';
   } catch { gpu = {state:'offline'}; }
   $('state').textContent = states[gpu.state][0];
   document.querySelector('.state').classList.toggle('ok',['ready','active'].includes(gpu.state));
@@ -322,7 +324,7 @@ async function beginSession() {
     s.capture.createMediaStreamSource(stream).connect(s.mic).connect(s.capture.destination);
     updateMic(s);
     const url = new URL('/v1/realtime',location.href);
-    url.protocol = 'ws:';
+    url.protocol = url.protocol.replace('http','ws');
     url.search = new URLSearchParams({model:'MiniCPM-o-5.5',mode:mode === 'audio' ? 'audio' : 'omni'});
     const ws = s.socket = new WebSocket(url);
     ws.onopen = () => {

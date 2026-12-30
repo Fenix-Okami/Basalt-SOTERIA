@@ -8,7 +8,6 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { attachBridge } from './bridge.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const bind = '127.0.0.1';
 const { WebSocketServer } = await import('ws').catch(() => {
   console.error('Run npm --prefix miniCPM ci --omit=dev from the Basalt-SOTERIA checkout.');
   process.exit(1);
@@ -22,7 +21,7 @@ const mime = { '.html':'text/html', '.css':'text/css', '.js':'text/javascript', 
   '.svg':'image/svg+xml', '.woff2':'font/woff2', '.wav':'audio/wav', '.mp3':'audio/mpeg',
   '.webp':'image/webp', '.wasm':'application/wasm', '.webmanifest':'application/manifest+json' };
 
-export async function createConsole({app, availability, launch}) {
+export async function createConsole({app, availability, launch, hosts = ['127.0.0.1'], origins = []}) {
   const dist = app && join(app, 'dist');
   let cases, presets;
   if (app && existsSync(join(dist, 'index.html'))) {
@@ -35,12 +34,14 @@ export async function createConsole({app, availability, launch}) {
   } else if (app) console.warn('Build the optional OpenBMB app in', app);
   const official = Boolean(cases && presets);
 
-  const localOrigin = () => 'http://' + bind + ':' + server.address().port;
-  const validHost = req => req.headers.host === bind + ':' + server.address().port;
+  // The page's own addresses: this computer's `hosts`, and the `origins` of a proxy in front. A request that names any
+  // other host or comes from another site's page is refused.
+  const originOf = req => [...hosts.map(host => 'http://' + host + ':' + server.address().port), ...origins]
+    .find(origin => new URL(origin).host === req.headers.host);
   const server = createServer(async (req, res) => {
-    const origin = localOrigin();
-    if (!validHost(req) || (req.headers.origin && req.headers.origin !== origin)) return res.writeHead(403).end();
-    res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws://" + req.headers.host + "; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
+    const origin = originOf(req);
+    if (!origin || (req.headers.origin && req.headers.origin !== origin)) return res.writeHead(403).end();
+    res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' " + origin.replace('http','ws') + "; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     try {
@@ -70,12 +71,12 @@ export async function createConsole({app, availability, launch}) {
   const wss = new WebSocketServer({noServer:true, maxPayload: 3 * 1024 * 1024, perMessageDeflate:false});
   const bridge = attachBridge({availability, launch});
   server.on('upgrade', (req, socket, head) => {
-    const origin = localOrigin();
-    if (!URL.canParse(req.url, origin)) return socket.destroy();
+    const origin = originOf(req);
+    if (!origin || req.headers.origin !== origin || !URL.canParse(req.url, origin)) return socket.destroy();
     const u = new URL(req.url, origin);
     const mode = u.searchParams.get('mode');
-    if (!validHost(req) || req.headers.origin !== origin || u.pathname !== '/v1/realtime' ||
-        !['audio','omni'].includes(mode) || u.searchParams.get('model') !== 'MiniCPM-o-5.5') return socket.destroy();
+    if (u.pathname !== '/v1/realtime' || !['audio','omni'].includes(mode) ||
+        u.searchParams.get('model') !== 'MiniCPM-o-5.5') return socket.destroy();
     wss.handleUpgrade(req, socket, head, ws => bridge.connect(ws, mode));
   });
 

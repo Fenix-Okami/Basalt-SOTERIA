@@ -45,10 +45,11 @@ class FakeEngine extends EventEmitter {
   }
 }
 
-export async function fixture(t, app) {
+export async function fixture(t, app, origins) {
   const test = {state:'ready',engines:[]};
   const server = await createConsole({
     app,
+    origins,
     availability:async () => ({state:test.state, name:'Test GPU',total:16384,free:13000}),
     launch(mode) {
       const engine = new FakeEngine(mode);

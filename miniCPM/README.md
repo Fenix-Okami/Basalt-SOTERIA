@@ -31,11 +31,27 @@ Put `--minicpm` immediately after `serve`. This mode does not start a second tex
   before clearing, reloading or starting another conversation. The SOTERIA page keeps
   the current transcript in memory only.
 
-The server binds to `127.0.0.1:9529` and accepts same-origin browser sessions.
+The server binds to `127.0.0.1:9529` and accepts same-origin browser sessions. `--host ADDRESS`
+binds to another address of this computer, or to all of them with `0.0.0.0`. The console has no
+password, so anyone who can reach that address can use it.
 One session at a time can use the GPU. The browser polls the local availability check.
 On start, the launcher checks GPU 0 with `nvidia-smi` and declines to load if it reports
 less than 11,800 MiB free or utilization of 25% or more. These checks are snapshots.
 Keep the console stopped while another job needs exclusive use of the card.
+
+## Use from another device
+
+Browsers allow the microphone and camera only over HTTPS or on the computer itself, so another
+device needs an HTTPS address in front of the console. Name it with `--origin`, because the
+console refuses pages from addresses it does not know. With Tailscale, for example:
+
+```powershell
+.\bin\basalt.exe serve --minicpm --origin https://my-pc.my-tailnet.ts.net:8445
+tailscale serve --https=8445 http://127.0.0.1:9529
+```
+
+Run the second command in its own terminal. Only devices on that tailnet can open the address,
+and it is gone when you stop the command.
 
 ## Setup from a fresh checkout
 

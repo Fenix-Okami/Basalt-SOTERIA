@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { get } from 'node:http';
 import { WebSocket } from 'ws';
 import { fixture } from './fixture.mjs';
 
@@ -29,6 +30,24 @@ test('loopback and origin checks, static file isolation and no automatic launch'
   const ws = new WebSocket(fake.url,{origin:'https://invalid.example'});
   await once(ws,'error');
   assert.equal(fake.engines.length,0);
+});
+
+test('a proxy in front serves the page over HTTPS, any other host is refused',async t => {
+  const origin = 'https://console.example:8445', host = 'console.example:8445';
+  const fake = await fixture(t,undefined,[origin]);
+  const page = async headers => {
+    const [res] = await once(get(fake.origin,{headers}),'response');
+    res.resume();
+    return res;
+  };
+  assert.equal((await page({host:'invalid.example'})).statusCode,403);
+  const res = await page({host});
+  assert.equal(res.statusCode,200);
+  assert.match(res.headers['content-security-policy'],/connect-src 'self' wss:\/\/console\.example:8445;/);
+  const ws = new WebSocket(fake.url,{origin,headers:{host}});
+  await once(ws,'open');
+  ws.terminate();
+  await once(new WebSocket(fake.url,{origin}),'error');
 });
 
 test('busy GPU and second session refuse to launch, disconnect releases the session',async t => {
