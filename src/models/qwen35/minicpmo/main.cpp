@@ -108,6 +108,7 @@ void run(const Options& o, const fs::path& default_reference) {
     req.paths = {o.model};
     req.max_context = live ? kLiveContext : kContext;
     req.kv = "fp16";
+    req.cpu_experts = live;   // a second of a call has to be computed within a second
     model::Started started;
     if (live) {
         // A different workload can start while the media components are loading.

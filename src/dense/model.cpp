@@ -267,6 +267,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    host_experts.reset();
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -704,6 +705,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false) || !moe_stages(*m))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
+    }
+    if (o.cpu_experts && std::any_of(w.layers.begin(), w.layers.end(), [](const Layer& L) { return L.n_slots > 0; })) {
+        if (!(m->host_experts = HostExperts::make(g, kHostChunk, err))) {
+            err = o.arch + ": " + err;
+            return nullptr;
+        }
+        m->moe.host = m->wmoe.host = m->host_experts->share();
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
         err = o.arch + ": out of device memory for the decode scratch";

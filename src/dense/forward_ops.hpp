@@ -341,7 +341,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.  The experts of a layer in
-// mapped RAM are brought to the card first, those the rows chose alone.
+// mapped RAM are brought to the card first, those the rows chose alone, or computed by the CPU (MoeScratch::host).
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
 static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
@@ -356,16 +356,17 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
+        const bool shares = L.experts_mapped && ms.host.bell && n <= ms.host.rows;
         const unsigned long long* at = L.expert_blobs;   // the experts' addresses for these rows
         if (L.experts_mapped) {
             const kernels::moe::KeptExperts kept{L.experts, ex.blob, E, L.expert_blobs, L.expert_scores};
-            kernels::moe::bring_experts(ms.idx, n, K, x, H, kept, ms.copies, ms.stage, {}, ms.now, s);
+            kernels::moe::bring_experts(ms.idx, n, K, x, H, kept, ms.copies, ms.stage, ms.host, ms.now, s);
             at = ms.now;
         }
         if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
-            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s, shares ? at : nullptr);
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
@@ -407,6 +408,7 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             d.dst_ids = ms.dst;
             d.ld_dst = H;
             fp4::run(d, s);
+            if (shares) kernels::moe::take_shared_f16(ms.idx, n, K, at, ms.host, d.dst_f16, H, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
@@ -414,6 +416,7 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (shares) kernels::moe::take_shared(ms.idx, n, K, at, ms.host, ms.y, H, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }

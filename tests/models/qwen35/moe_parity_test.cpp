@@ -1,12 +1,16 @@
 // tests/models/qwen35/moe_parity_test.cpp - a qwen35moe pack's routed experts: the tensor-core W4A16 kernels (decode) against the
 // grouped products (prompt chunks: the FP4 block-scaled path the engine runs, and the MMQ path it replaced), on the first
-// layer's real experts with the same routing, and a double-precision host reference.  Usage:
+// layer's real experts with the same routing, and a double-precision host reference; then both with the experts brought from
+// mapped RAM (bring_experts), and with the CPU computing a share of them (dense::HostExperts).  Usage:
 //   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "dense/host_experts.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
@@ -164,14 +169,19 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&dblk, (E + 1) * 4));
     CK(cudaMalloc(&dh16, (size_t) P * F * 2));
     CK(cudaMalloc(&dy_fp4, (size_t) P * H * 4));
-    const auto run_fp4 = [&](int n, std::vector<float>& y) {
+    // `at`: the experts' addresses in place of `dev`; with `host` the pairs without one are the host's
+    const auto run_fp4 = [&](int n, std::vector<float>& y, const unsigned long long* at = nullptr, const moe::HostShare* host = nullptr) {
         const int pairs = n * K;
-        moe::group(didx, n, K, E, dbounds, dtok, ddst, dexp, nullptr);
+        moe::group(didx, n, K, E, dbounds, dtok, ddst, dexp, nullptr, host ? at : nullptr);
         fp4::plan_blocks(dbounds, E, dtile, dblk, nullptr);
         fp4::quantize_tokens(dx, n, H, H, da4x, dgsx, nullptr, true);
         fp4::Product g;
-        g.base = dev;
-        g.stride = blob;
+        if (at) {
+            g.blobs = at;
+        } else {
+            g.base = dev;
+            g.stride = blob;
+        }
         g.blk_off = dblk;
         g.blocks = fp4::max_blocks(pairs, E);
         g.n = E;
@@ -203,6 +213,7 @@ int main(int argc, char** argv) {
         dn.dst_ids = ddst;
         dn.ld_dst = H;
         fp4::run(dn, nullptr);
+        if (host) moe::take_shared(didx, n, K, at, *host, dy_fp4, H, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return false;
         y.resize((size_t) pairs * H);
         cudaMemcpy(y.data(), dy_fp4, y.size() * 4, cudaMemcpyDeviceToHost);
@@ -272,5 +283,75 @@ int main(int argc, char** argv) {
         std::printf("bits: %zu of %zu values of the first %d tokens differ between a batch of %d and of %d tokens\n", bad, y_half.size(), N / 2, N, N / 2);
         if (bad != 0) return 1;
     }
-    return r_pair < 0.05 && r_mmq < 0.05 ? 0 : 1;
+
+    // the experts in mapped RAM and a few of them kept on the card: windows of kRows rows, then the first tokens as a chunk
+    constexpr int kSlots = 44, kRows = 4;
+    const int chunk = std::min(N, 64);
+    uint8_t *mapped, *slots, *stage;
+    float* scores;
+    unsigned long long* now;
+    moe::ExpertCopies copies;
+    CK(cudaHostAlloc((void**) &mapped, layer, cudaHostAllocMapped));
+    std::memcpy(mapped, host.data(), layer);
+    CK(cudaMalloc(&slots, kSlots * blob));
+    CK(cudaMalloc(&stage, layer));
+    CK(cudaMalloc(&scores, E * 4));
+    CK(cudaMalloc(&now, E * 8));
+    CK(cudaMalloc(&copies.from, E * 8));
+    CK(cudaMalloc(&copies.to, E * 8));
+    CK(cudaMalloc(&copies.n, 4));
+    int failed = 0;
+    for (const bool shared : {false, true}) {
+        std::unique_ptr<basalt::dense::HostExperts> cpu;
+        if (shared) {
+            basalt::dense::Geometry g;
+            g.n_embd = H;
+            g.moe_ff = F;
+            g.moe_experts = E;
+            g.moe_used = K;
+            if (!(cpu = basalt::dense::HostExperts::make(g, chunk, err))) { std::printf("%s\n", err.c_str()); return 1; }
+        }
+        const moe::HostShare share = cpu ? cpu->share() : moe::HostShare{};
+        const moe::KeptExperts kept{mapped, blob, E, dblobs, scores};
+        std::vector<unsigned long long> at(E, 0);
+        for (int e = 0; e < kSlots; ++e) at[(size_t) e] = (unsigned long long) (uintptr_t) (slots + (size_t) e * blob);
+        CK(cudaMemcpy(dblobs, at.data(), at.size() * 8, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(slots, host.data(), kSlots * blob, cudaMemcpyHostToDevice));
+        CK(cudaMemset(scores, 0, E * 4));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int t = 0; t < N; t += kRows) {
+            const int n = std::min(kRows, N - t);
+            const int32_t* ids = didx + (size_t) t * K;
+            float *rows = dx + (size_t) t * H, *out = dy_new + (size_t) t * K * H;
+            basalt::kernels::PdlScope pdl(true, true);
+            moe::bring_experts(ids, n, K, rows, H, kept, copies, stage, share, now, nullptr);
+            basalt::kernels::moe_plan(ids, n, K, E, now, dptr, dstart, dng, ddst, dtok, nullptr);
+            const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, n * K};
+            moe::gate_up_tile(ex, tp, rows, n, dxh, dhw, nullptr);
+            moe::down_tile(ex, tp, dhw, out, nullptr);
+            if (cpu) moe::take_shared(ids, n, K, now, share, out, H, nullptr);
+        }
+        CK(cudaDeviceSynchronize());
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / N;
+        std::vector<float> y_rows((size_t) P * H), y_chunk;
+        CK(cudaMemcpy(y_rows.data(), dy_new, y_rows.size() * 4, cudaMemcpyDeviceToHost));
+        moe::bring_experts(didx, chunk, K, dx, H, kept, copies, stage, share, now, nullptr);
+        if (!run_fp4(chunk, y_chunk, now, cpu ? &share : nullptr)) { std::printf("fp4 run over brought experts failed\n"); return 1; }
+        const auto against = [&](const std::vector<float>& a, const std::vector<float>& b, const char* what) {
+            size_t other = 0;   // the pairs with other bits than the card's over its own blobs: the CPU's
+            double n2 = 0, d2 = 0;
+            for (size_t p = 0; p < a.size() / (size_t) H; ++p) other += std::memcmp(&a[p * H], &b[p * H], (size_t) H * 4) != 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                n2 += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+                d2 += (double) b[i] * b[i];
+            }
+            const double rms = std::sqrt(n2 / d2);
+            std::printf("y   : %s, %s: %zu of %zu pairs differ in bits, relative RMS difference = %.5f\n", what,
+                        cpu ? "a share on the CPU" : "brought from RAM", other, a.size() / (size_t) H, rms);
+            return cpu ? other > 0 && rms < 0.02 : other == 0;
+        };
+        failed += !against(y_rows, y_old, "windows") + !against(y_chunk, y_fp4, "a chunk");
+        std::printf("      %.1f us a row in windows of %d\n", us, kRows);
+    }
+    return r_pair < 0.05 && r_mmq < 0.05 && !failed ? 0 : 1;
 }

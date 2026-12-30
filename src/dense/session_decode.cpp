@@ -471,6 +471,7 @@ Result Session::decode_kept(model::ModelSession* const* sessions, const int* kep
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
 Result Session::settle(int64_t pos, bool defer) {
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
+    if (m_.host_experts) m_.host_experts->wake();
     const auto invalid = [&](const std::string& err) {
         cells_valid_ = 0;
         return fail(err);

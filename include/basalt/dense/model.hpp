@@ -163,6 +163,9 @@ struct Options {
     bool kv_pool = false;
     /// With the KV pool: --kv-pool full|N, the KV held from start as a floor (core/kv_floor.hpp; 0: none, the pool is elastic).
     int64_t kv_floor = 0;
+    /// Where layers have slots (Layer::n_slots), the CPU computes the experts not worth a copy. Its arithmetic is its own (W4A8),
+    /// so a token's bits then depend on which experts the card holds.
+    bool cpu_experts = false;
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;

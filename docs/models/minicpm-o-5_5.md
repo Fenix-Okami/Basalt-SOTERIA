@@ -123,7 +123,10 @@ experts per token. Its vocabulary has 248,168 entries.
 The 19.58 GiB pack exceeds a 16 GiB card's capacity. Basalt then keeps all routed experts in
 page-locked RAM (16.9 GiB) and copies of each layer's most used ones in the VRAM left beside
 session memory. When a token chooses an expert that VRAM lacks, the GPU copies it over PCIe in
-place of a less used one.
+place of a less used one. In a live session the CPU computes such an expert instead, unless
+enough tokens chose it to be worth a copy. The CPU rounds a little differently, so the wording
+of a live reply can depend on how many experts fit in VRAM. Text and single turns give the same
+reply however many fit.
 
 How many fit is decided once, from the memory that is free when the model loads. On an RTX 5070 Ti
 with nothing else running, about 110 of each layer's 256 experts fit for text, 60 for a live voice

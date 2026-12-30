@@ -274,6 +274,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         basalt::log::info("basalt qwen35", "after dense weights: %.2f GiB budget, %.2f GiB decode copies",
                           (double) free / 1073741824.0, (double) placement.copies / 1073741824.0);
         if (!plan_experts(path, g, want_mtp, placement.resident, placement.slots, err)) return false;
+        o.cpu_experts = req.cpu_experts;
     }
     w.out_norm = floats(gg, "output_norm.weight", H, err);
     if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
