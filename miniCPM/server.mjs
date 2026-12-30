@@ -21,7 +21,7 @@ const mime = { '.html':'text/html', '.css':'text/css', '.js':'text/javascript', 
   '.svg':'image/svg+xml', '.woff2':'font/woff2', '.wav':'audio/wav', '.mp3':'audio/mpeg',
   '.webp':'image/webp', '.wasm':'application/wasm', '.webmanifest':'application/manifest+json' };
 
-export async function createConsole({app, availability, launch, hosts = ['127.0.0.1'], origins = []}) {
+export async function createConsole({app, availability, launch, voices = () => [], hosts = ['127.0.0.1'], origins = []}) {
   const dist = app && join(app, 'dist');
   let cases, presets;
   if (app && existsSync(join(dist, 'index.html'))) {
@@ -50,7 +50,7 @@ export async function createConsole({app, availability, launch, hosts = ['127.0.
       if (path === '/health') {
         const gpu = await availability();
         const state = bridge.state() || gpu.state;
-        return res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({...gpu, state, official}));
+        return res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({...gpu, state, official, voices:voices()}));
       }
       let target = files.get(path);
       if (official && !target) {
@@ -69,7 +69,7 @@ export async function createConsole({app, availability, launch, hosts = ['127.0.
   });
 
   const wss = new WebSocketServer({noServer:true, maxPayload: 3 * 1024 * 1024, perMessageDeflate:false});
-  const bridge = attachBridge({availability, launch});
+  const bridge = attachBridge({availability, launch, voices});
   server.on('upgrade', (req, socket, head) => {
     const origin = originOf(req);
     if (!origin || req.headers.origin !== origin || !URL.canParse(req.url, origin)) return socket.destroy();

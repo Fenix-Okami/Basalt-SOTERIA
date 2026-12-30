@@ -44,8 +44,8 @@ allocations before speech synthesis. For live microphone input and video, use th
 
 A voice is a folder in `voices` beside the other media files. It holds `reference.wav`, the
 recording that the language model hears, and `prompt_cache.gguf`, the speech decoder's cache of
-the same recording. The command takes one with `--voice DIR`, and uses OpenBMB's default voice
-without it.
+the same recording. The console lists these folders in its settings, and the command takes one
+with `--voice DIR`. Without a voice, both use OpenBMB's default one.
 
 `tools/convert/minicpmo_voice.py` makes a voice from 3 to 15 seconds of clean speech by one
 person who agrees to it, as WAV, FLAC or MP3. It runs on the CPU and needs OpenBMB's original

@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { parseArgs, promisify } from 'node:util';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { isIPv4 } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import { resolve, join } from 'node:path';
@@ -55,12 +55,16 @@ function availability(force = false) {
   return status;
 }
 
-function launch(mode) {
-  return spawn(engine, ['--model',model,'--media-dir',media,'--duplex',mode], {
+// Each folder in `voices` is one voice, made by tools/convert/minicpmo_voice.py.
+const voiceDir = join(media, 'voices');
+const voices = () => !existsSync(voiceDir) ? [] : readdirSync(voiceDir).filter(name =>
+  ['reference.wav','prompt_cache.gguf'].every(file => existsSync(join(voiceDir, name, file))));
+function launch(mode, voice) {
+  return spawn(engine, ['--model',model,'--media-dir',media,'--duplex',mode, ...voice ? ['--voice',join(voiceDir,voice)] : []], {
     cwd:root, windowsHide:true, stdio:['pipe','pipe','pipe'],
   });
 }
-const server = await createConsole({app: args.demo || existsSync(app) ? app : undefined, availability, launch, hosts, origins});
+const server = await createConsole({app: args.demo || existsSync(app) ? app : undefined, availability, launch, voices, hosts, origins});
 server.on('error', error => {
   console.error(error.code === 'EADDRINUSE' ? 'Port 9529 is already in use. Check http://' + hosts[0] + ':' + port : error.message);
   process.exitCode = 1;

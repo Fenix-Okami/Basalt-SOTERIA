@@ -18,8 +18,9 @@ Omit `--minicpm` to use the regular `serve --model` or `serve --config` command.
 Put `--minicpm` immediately after `serve`. This mode does not start a second text server.
 
 * **Check devices** tests the microphone level and camera preview inside the browser.
-  It works while the GPU is busy. The settings dialog also lets you choose devices
-  and enter an optional system prompt, up to 2,048 UTF-8 bytes.
+  It works while the GPU is busy. The settings dialog also lets you choose devices and the
+  speaking voice, and enter an optional system prompt, up to 2,048 UTF-8 bytes. The
+  [voices section](../docs/models/minicpm-o-5_5.md#make-a-voice) shows how to add a voice.
 * **Voice** uses microphone input alone. **Camera** and **Screen** open a local preview
   immediately after permission. Choose **Voice** to release the preview. Pick a mode
   before starting a session. Screen sharing captures the chosen surface without system audio.

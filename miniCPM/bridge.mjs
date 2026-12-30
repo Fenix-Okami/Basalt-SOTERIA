@@ -27,7 +27,7 @@ function frame(type, id, data) {
   return {type, input_id:id, ...data};
 }
 
-export function attachBridge({availability, launch}) {
+export function attachBridge({availability, launch, voices}) {
   let active = false;
   let modelReady = false;
   return { connect, state: () => active ? (modelReady ? 'active' : 'loading') : null };
@@ -126,7 +126,9 @@ export function attachBridge({availability, launch}) {
       if (closed) return;
       const prompt = Buffer.from(typeof payload?.system_prompt === 'string' ? payload.system_prompt : '');
       if (prompt.length > 2048) return fail('Use a shorter system prompt (up to 2048 UTF-8 bytes).');
-      child = launch(mode);
+      const voice = payload?.voice || '';
+      if (voice && !voices().includes(voice)) return fail('That voice is not in the voices folder. Choose another in the settings.');
+      child = launch(mode, voice);
       loadTimer = setTimeout(() => fail('Model load timed out.'), 110000);
       let output = Buffer.alloc(0);
       let reason = 'Local engine stopped. Check GPU availability and model paths.';

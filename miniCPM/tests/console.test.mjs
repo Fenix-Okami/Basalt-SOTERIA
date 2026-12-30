@@ -66,6 +66,7 @@ test('simulated duplex camera, microphone, playback, interrupts, captions and te
   const page = await pageFor(t,fake);
   await page.click('#settings');
   await page.fill('#prompt','Short answers.');
+  await page.selectOption('#speaker','Tenor');
   await page.click('#done');
   await page.click('[data-mode=camera]');
   await page.waitForFunction(() => document.getElementById('preview').videoWidth > 0);
@@ -75,6 +76,7 @@ test('simulated duplex camera, microphone, playback, interrupts, captions and te
   const child = fake.engines[0];
   assert.equal(child.mode,'omni');
   assert.equal(child.prompt,'Short answers.');
+  assert.equal(child.voice,'Tenor');
   const [unit] = await once(child,'unit',{signal:AbortSignal.timeout(5000)});
   assert.equal(unit.audio.length,64000);
   assert(unit.audio.some(byte => byte !== 0));

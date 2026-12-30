@@ -5,7 +5,7 @@ import { get } from 'node:http';
 import { WebSocket } from 'ws';
 import { fixture } from './fixture.mjs';
 
-async function open(t, fake) {
+async function open(t, fake, voice) {
   const ws = new WebSocket(fake.url,{origin:fake.origin});
   t.after(() => ws.terminate());
   const messages = [];
@@ -17,7 +17,7 @@ async function open(t, fake) {
   };
   await once(ws,'open');
   const send = data => ws.send(JSON.stringify(data));
-  send({type:'session.init',payload:{system_prompt:'Short replies.'}});
+  send({type:'session.init',payload:{system_prompt:'Short replies.',voice}});
   return {ws, next, send};
 }
 
@@ -48,6 +48,15 @@ test('a proxy in front serves the page over HTTPS, any other host is refused',as
   await once(ws,'open');
   ws.terminate();
   await once(new WebSocket(fake.url,{origin}),'error');
+});
+
+test('a session starts only with a voice of the list',async t => {
+  const fake = await fixture(t);
+  const refused = await open(t,fake,'../Alto');
+  assert.match((await refused.next('error')).message,/not in the voices folder/);
+  assert.equal(fake.engines.length,0);
+  await (await open(t,fake,'Alto')).next('session.created');
+  assert.equal(fake.engines[0].voice,'Alto');
 });
 
 test('busy GPU and second session refuse to launch, disconnect releases the session',async t => {

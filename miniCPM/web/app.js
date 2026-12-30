@@ -70,6 +70,11 @@ function render() {
   $('metrics').hidden = !s?.ready || !$('metrics').textContent;
 }
 
+function fill(select, first, options) {
+  const old = select.value;
+  select.replaceChildren(new Option(first,''),...options);
+  select.value = options.some(option => option.value === old) ? old : '';
+}
 async function health() {
   try {
     const response = await fetch('/health', {signal:AbortSignal.timeout(5000)});
@@ -87,6 +92,7 @@ async function health() {
     $('free').textContent = (gpu.free/1024).toFixed(1) + ' GiB free';
   }
   $('official').hidden = !gpu.official;
+  if (gpu.voices) fill($('speaker'),'Default',gpu.voices.map(name => new Option(name)));
   render();
 }
 health();
@@ -330,7 +336,7 @@ async function beginSession() {
     url.search = new URLSearchParams({model:'MiniCPM-o-5.5',mode:mode === 'audio' ? 'audio' : 'omni'});
     const ws = s.socket = new WebSocket(url);
     ws.onopen = () => {
-      if (s === current) ws.send(JSON.stringify({type:'session.init',payload:{system_prompt:$('prompt').value.trim()}}));
+      if (s === current) ws.send(JSON.stringify({type:'session.init',payload:{system_prompt:$('prompt').value.trim(),voice:$('speaker').value}}));
     };
     ws.onmessage = ({data}) => {
       if (s !== current) return;
@@ -380,13 +386,8 @@ async function listDevices() {
   if (!navigator.mediaDevices?.enumerateDevices) return;
   const devices = await navigator.mediaDevices.enumerateDevices();
   for (const [id,kind] of [['input','audioinput'],['lens','videoinput']]) {
-    const select = $(id);
-    const old = select.value;
-    select.replaceChildren(new Option('System default',''));
-    for (const device of devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default')) {
-      select.add(new Option(device.label || 'Device ' + select.length,device.deviceId));
-    }
-    select.value = [...select.options].some(option => option.value === old) ? old : '';
+    fill($(id),'System default',devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default')
+      .map((device,i) => new Option(device.label || 'Device ' + (i+1),device.deviceId)));
   }
 }
 function stopTest() {
