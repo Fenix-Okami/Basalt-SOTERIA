@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
             g.moe_ff = F;
             g.moe_experts = E;
             g.moe_used = K;
-            if (!(cpu = basalt::dense::HostExperts::make(g, chunk, err))) { std::printf("%s\n", err.c_str()); return 1; }
+            if (!(cpu = basalt::dense::HostExperts::make(g, chunk, 1, err))) { std::printf("%s\n", err.c_str()); return 1; }
         }
         const moe::HostShare share = cpu ? cpu->share() : moe::HostShare{};
         const moe::KeptExperts kept{mapped, blob, E, dblobs, scores};
@@ -351,6 +351,7 @@ int main(int argc, char** argv) {
             return cpu ? other > 0 && rms < 0.02 : other == 0;
         };
         failed += !against(y_rows, y_old, "windows") + !against(y_chunk, y_fp4, "a chunk");
+        failed += cpu && cpu->computed() == 0;
         std::printf("      %.1f us a row in windows of %d\n", us, kRows);
     }
     return r_pair < 0.05 && r_mmq < 0.05 && !failed ? 0 : 1;

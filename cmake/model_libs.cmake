@@ -524,7 +524,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/host_experts.cpp src/dense/forward.cpp
-  src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
+  src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/forward_features.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
@@ -535,6 +535,32 @@ target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runt
 set(BASALT_MINICPM_OMNI "" CACHE PATH "Optional OpenBMB llama.cpp-omni source with the external language model interface")
 if(BASALT_MINICPM_OMNI AND BASALT_MODEL_QWEN35MOE)
   add_subdirectory(src/models/qwen35/minicpmo)
+endif()
+if(BASALT_BUILD_DRAMA3)
+  add_library(basalt-drama3 SHARED src/models/qwen35/drama3.cpp src/models/qwen35/drama3_tower.cu)
+  target_link_libraries(basalt-drama3 PRIVATE model_qwen35 ${_gpu_runtime_target})
+  target_include_directories(basalt-drama3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(basalt-drama3 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>"
+                        LIBRARY_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
+  if(WIN32)
+    target_sources(basalt-drama3 PRIVATE src/models/qwen35/drama3.def)
+  endif()
+  if(BUILD_TESTING)
+    add_executable(qwen35_drama3_session_test tests/models/qwen35/drama3_session_test.cpp)
+    target_link_libraries(qwen35_drama3_session_test PRIVATE basalt-drama3 model_file artifact warnings ${_gpu_runtime_target})
+    if(WIN32)
+      set_target_properties(qwen35_drama3_session_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
+    endif()
+    basalt_gpu_test(NAME qwen35_drama3_session_test COMMAND qwen35_drama3_session_test)
+    set_tests_properties(qwen35_drama3_session_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
+    add_executable(qwen35_drama3_pack_test tests/models/qwen35/drama3_pack_test.cpp)
+    target_link_libraries(qwen35_drama3_pack_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+    basalt_cpu_test(NAME qwen35_drama3_pack_test COMMAND qwen35_drama3_pack_test)
+    set_tests_properties(qwen35_drama3_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+    basalt_gpu_test(NAME qwen35_drama3_speech_test COMMAND "${CMAKE_COMMAND}"
+      "-DROOT=${PROJECT_SOURCE_DIR}" -P "${PROJECT_SOURCE_DIR}/tests/models/qwen35/drama3_speech_test.cmake")
+    set_tests_properties(qwen35_drama3_speech_test PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP Drama 3" TIMEOUT 600 RUN_SERIAL TRUE)
+  endif()
 endif()
 if(BUILD_TESTING)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or

@@ -152,6 +152,18 @@ struct ChunkScratch {
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
 };
 
+/// The rows of a call of Session::features that run together (kFeatureRows): layer by layer, each in decode windows whose
+/// residual, positions and so on lie in these.
+constexpr int kFeatureRows = 512;
+struct FeatureScratch {
+    uint16_t* x = nullptr;                        // [rows][n_embd]: the residual
+    float *xn = nullptr, *shared = nullptr;       // [rows][n_embd]: the experts' normed rows, the shared expert's output
+    int32_t *tok = nullptr, *pos = nullptr;       // [rows], [rows][3]
+    int32_t *pos0 = nullptr, *keep = nullptr;     // [windows][2], [windows]: each one's first cell and its rows
+    int32_t* left = nullptr;                      // kernels::moe::load_experts' [experts] each
+    unsigned long long* now = nullptr;
+};
+
 struct SessionState;
 /// A second card that holds the model's last layers and reads them for the main card: the prompt split reads a long prompt's
 /// chunks through them while the main card reads the next chunk's first layers (stage_prompt_split.cpp).
@@ -178,12 +190,13 @@ public:
     Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena, moe_stage, wmoe_stage;
-    MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
+    MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows), or kFeatureRows feature rows'
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
     std::unique_ptr<HostExperts> host_experts;   // Options::cpu_experts (null: the card computes every expert)
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
     ChunkScratch cs;
+    FeatureScratch fs;                           // with Options::feature_rows, in place of cs
     bool chunk_ready = false;
     int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
@@ -359,7 +372,8 @@ struct BatchSeg {
 };
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S);
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
-void batch_body(Model& m, const BatchSeg* segs, int S);
+/// `features`: the rows' embeddings are in Model::ws.x, and the window ends with their normed rows in xq and xn, without the head.
+void batch_body(Model& m, const BatchSeg* segs, int S, bool features = false);
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);
 /// Runs a prompt chunk; rows are token embeddings, or `rows` (fp32 [T][n_embd]) when given.  `pos3` [T][3].
 /// `paced`: decode windows run beside it (PrefillRequest::beside): its layers go out a few at a time, at most two slices in

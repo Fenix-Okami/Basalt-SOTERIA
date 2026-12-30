@@ -2,6 +2,7 @@
 // width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
+//   - load_experts: that every expert the rows chose is on the card in one of the passes, and what each pass brings there.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 2 to 160 rows, under PDL, and at the
 //     F=256 tensor-parallel shard width.
@@ -140,6 +141,7 @@ struct Mapped {
             kept.scores = up(std::vector<float>(E, 0.0f));
         }
         CK(cudaMalloc(&copies.from, E * 8)); CK(cudaMalloc(&copies.to, E * 8)); CK(cudaMalloc(&copies.n, 4)); CK(cudaMalloc(&now, E * 8));
+        copies.total = up(std::vector<unsigned long long>(1, 0));
         if (host_rows > 0) {
             host.rows = host_rows;
             const size_t pairs = (size_t) host_rows * K;
@@ -153,21 +155,21 @@ struct Mapped {
     }
     ~Mapped() {
         for (void* p : {(void*) slots, (void*) stage, (void*) kept.blobs, (void*) kept.scores, (void*) copies.from, (void*) copies.to,
-                        (void*) copies.n, (void*) now, (void*) host.rings})
+                        (void*) copies.n, (void*) copies.total, (void*) now, (void*) host.rings})
             if (p) cudaFree(p);
         for (void* p : {(void*) ram, (void*) host.bell, (void*) host.x, (void*) host.experts, (void*) host.y})
             if (p) cudaFreeHost(p);
     }
     Mapped(const Mapped&) = delete;
     Mapped& operator=(const Mapped&) = delete;
-    void bring(const int32_t* idx, int rows, const float* x) const {
-        moe::bring_experts(idx, rows, K, x, H, kept, copies, stage, host, now, nullptr);
+    void bring(const int32_t* idx, int rows, const float* x, bool to_stage = true) const {
+        moe::bring_experts(idx, rows, K, x, H, kept, copies, to_stage ? stage : nullptr, host, now, nullptr);
     }
 };
 
 // bring_experts call after call beside its rule on the CPU: `n_slots` experts kept on the card, this thread the host of calls of up
-// to `host_rows` rows (0: no host). The rule ranks by the card's scores, which are checked against the rows' uses.
-int bring_differs(int n_slots, int host_rows) {
+// to `host_rows` rows (0: no host). Without `to_stage` the experts for the stage stay at home. The rule ranks by the card's scores, which are checked against the rows' uses.
+int bring_differs(int n_slots, int host_rows, bool to_stage) {
     constexpr size_t kBlob = 16 * 313;   // a whole piece of the copies and a part of one
     constexpr int kCalls = 90, kMostRows = 40;
     std::mt19937 gen(0xB121u);
@@ -183,6 +185,7 @@ int bring_differs(int n_slots, int host_rows) {
     const double decay = std::exp2(-1.0 / (shares ? moe::kShareRows : moe::kKeepRows));
     int kept = 0, staged = 0, shared = 0, bad = 0;
     uint32_t rings = 0;
+    unsigned long long total = 0;
     const auto address = [](const uint8_t* base, int i) { return (unsigned long long) (uintptr_t) (base + (size_t) i * kBlob); };
     const auto rows_of = [&](const auto& get, const std::vector<int32_t>& ids, const std::vector<bool>& host, const auto& want) {
         int wrong = 0;   // the host's rows, and no other row written
@@ -207,7 +210,7 @@ int bring_differs(int n_slots, int host_rows) {
         CK(cudaMemset(m.stage, kEmpty, experts.size()));
         {
             basalt::kernels::PdlScope pdl(true, true);
-            m.bring(dids, rows, dx);
+            m.bring(dids, rows, dx, to_stage);
         }
         CK(cudaDeviceSynchronize());
 
@@ -245,15 +248,16 @@ int bring_differs(int n_slots, int host_rows) {
             host[(size_t) e] = n > 0 && s < 0 && rows <= host_rows && n <= moe::kHostRows;
             const bool stage = n > 0 && s < 0 && !host[(size_t) e];
             const unsigned long long own = s >= 0 ? address(m.slots, s) : 0;
-            bad += blobs[(size_t) e] != own || now[(size_t) e] != (n == 0 ? 0 : stage ? address(m.stage, e) : own);
+            bad += blobs[(size_t) e] != own || now[(size_t) e] != (n == 0 ? 0 : stage ? address(to_stage ? m.stage : m.kept.home, e) : own);
             bad += s >= 0 && std::memcmp(&held[(size_t) s * kBlob], bytes, kBlob) != 0;
-            bad += std::memcmp(&put[(size_t) e * kBlob], stage ? bytes : empty.data(), kBlob) != 0;
-            copies += stage;
+            bad += std::memcmp(&put[(size_t) e * kBlob], stage && to_stage ? bytes : empty.data(), kBlob) != 0;
+            copies += stage && to_stage;
             staged += stage;
             for_host += host[(size_t) e];
         }
         shared += for_host;
         bad += down_(m.copies.n, 1)[0] != copies;
+        bad += down_(m.copies.total, 1)[0] != (total += (unsigned long long) copies);
         if (shares) {
             const moe::HostBell& bell = *m.host.bell;
             rings += for_host > 0;
@@ -301,12 +305,14 @@ int bring_differs(int n_slots, int host_rows) {
     }
     CK(cudaFree(dy));
     bad += (n_slots > 0 && kept == 0) + (staged == 0) + (shares && shared == 0);
-    std::printf("  %2d kept, a host for up to %2d rows: %d copies to keep, %d to the stage and %d experts for the host over %d calls; what differs "
-                "from the CPU's rule: %d  %s\n", n_slots, host_rows, kept, staged, shared, kCalls, bad, bad ? "FAIL" : "ok");
+    std::printf("  %2d kept, a host for up to %2d rows: %d copies to keep, %d %s and %d experts for the host over %d calls; what differs "
+                "from the CPU's rule: %d  %s\n", n_slots, host_rows, kept, staged, to_stage ? "to the stage" : "read at home", shared, kCalls, bad, bad ? "FAIL" : "ok");
     return bad;
 }
 
 }  // namespace
+
+#include "moe_load_parity.inc"
 
 int main(int argc, char** argv) {
     if (argc == 3) {
@@ -340,6 +346,8 @@ int main(int argc, char** argv) {
         sg[e] = tail[0]; su[e] = tail[1]; sd[e] = tail[2];
         gate[e].scale = sg[e]; upm[e].scale = su[e]; dn[e].scale = sd[e];
     }
+    fails += loaded_experts_differ(hexperts, blob, false) != 0;
+    fails += loaded_experts_differ(hexperts, blob, true) != 0;
     uint8_t* dexp = up(hexperts);
     const moe::Experts ex{dexp, blob, E, H, F};
 
@@ -836,7 +844,9 @@ int main(int argc, char** argv) {
         }
         // the blobs in page-locked RAM, brought to the card by bring_experts
         std::printf("bring_experts (blobs in mapped RAM):\n");
-        for (const auto& [slots, host_rows] : {std::pair<int, int>{0, 0}, {12, 0}, {12, 16}}) fails += bring_differs(slots, host_rows) != 0;
+        for (const bool to_stage : {true, false})
+            for (const auto& [slots, host_rows] : {std::pair<int, int>{0, 0}, {12, 0}, {12, 16}})
+                fails += bring_differs(slots, host_rows, to_stage) != 0;
         {
             int bad_b = 0;
             for (const int slots : {0, 40}) {

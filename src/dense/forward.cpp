@@ -1,5 +1,6 @@
 // src/dense/forward.cpp - a decode window of the dense stack: its commit, its layers' body, and its launch as a graph.
 #include "forward_ops.hpp"
+#include "session_internal.hpp"
 
 namespace basalt::dense {
 
@@ -33,14 +34,14 @@ namespace {
 
 // The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
 // captured once per row count and replayed at any position.
-void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
+void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree, bool features) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
-    if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    if (m.lb == 0 && !features) embed_rows(m, b.tok, T, s);
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
@@ -53,6 +54,11 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         win_ffn(m, L, T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
+    if (features) {
+        // Every row returns its hidden state. Only the final row needs the selected head scores.
+        wg::norm_pack(b.x, w.out_norm, g.eps, H, T, b.xq, b.xn, s);
+        return;
+    }
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
@@ -63,9 +69,9 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
 namespace {
 
 // One card's window: its inputs uploaded, then its graph for T rows (the first window of T rows runs as launched, then is
-// captured for the next ones).  `tokens` null: the card takes its rows from the other (a split's second card).
+// captured for the next ones). Null tokens mean external embeddings or the residual from an earlier card.
 bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                   std::string& err, const kernels::DraftTree* tree = nullptr) {
+                   std::string& err, const kernels::DraftTree* tree, const FeatureRows* rows = nullptr) {
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     auto cuda_fail = [&](const char* what, cudaError_t e) {
@@ -80,10 +86,23 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (rows) {
+        if (tokens) embed_rows(m, b.tok, 1, s);
+        else {
+            const float* embedding = rows->embeddings + (pos - rows->pos) * m.g.n_embd;
+            if (!rows->device) {
+                const auto e = cudaMemcpyAsync(b.tmp, embedding, (size_t) m.g.n_embd * sizeof(float), cudaMemcpyHostToDevice, s);
+                if (e != cudaSuccess) return cuda_fail("dense embedding", e);
+                embedding = b.tmp;
+            }
+            kernels::to_bf16(embedding, b.x, m.g.n_embd, s);
+        }
+    }
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
-    cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
+    // Token windows have at least one row. Use slot zero for the external-embedding graph.
+    cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][rows ? 0 : T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
         return cuda_ok("dense window", err);
@@ -93,13 +112,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
     if (!split) {
-        window_body(m, st, T, pos, tree);
+        window_body(m, st, T, pos, tree, rows != nullptr);
         if (!cuda_ok("dense window", err)) return false;
     }
     cudaGraph_t graph = nullptr;
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
         return cuda_fail("dense window capture", e);
-    window_body(m, st, T, pos, tree);
+    window_body(m, st, T, pos, tree, rows != nullptr);
     const cudaError_t ec = cudaStreamEndCapture(s, &graph);
     const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
     if (ei != cudaSuccess) {
@@ -125,6 +144,102 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
     return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+}
+
+model::Result Session::prepare_features() {
+    if (m_.split || drafter_ || block_ || m_.wd.head.type != kTypeF8 || !m_.wd.head.row_scales)
+        return fail("feature rows require a dedicated single-card decoder with an FP8 head");
+    return prepare();
+}
+
+model::Result Session::expert_use(uint64_t& copied, uint64_t& computed) {
+    unsigned long long total = 0;
+    if (g_.moe_experts > 0 && cudaMemcpy(&total, m_.wmoe.copies.total, sizeof total, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return fail("could not read the experts' copy count");
+    copied = total;
+    computed = m_.host_experts ? m_.host_experts->computed() : 0;
+    return {};
+}
+
+model::Result Session::keep_features(int64_t pos, std::vector<uint8_t>& state) {
+    if (auto r = settle(pos); !r.ok()) return r;
+    state.resize((size_t) m_.n_gdn * st_.gdn_floats * sizeof(float));
+    if (cudaMemcpyAsync(state.data(), st_.gdn, state.size(), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
+        cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        return fail("could not keep the recurrent state");
+    return {};
+}
+
+model::Result Session::rewind_features(const std::vector<uint8_t>& state) {
+    if (state.size() != (size_t) m_.n_gdn * st_.gdn_floats * sizeof(float)) return fail("not a kept recurrent state");
+    if (!join_commit()) return fail("could not finish the last feature row");
+    pend_T_ = 0;   // the last row is not kept
+    committed_ = -1;
+    st_.alt_ready = st_.state_written = false;
+    if (cudaMemcpyAsync(st_.gdn, state.data(), state.size(), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess ||
+        cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        return fail("could not restore the recurrent state");
+    return {};
+}
+
+model::Result Session::features(const FeatureRows& rows) {
+    if ((rows.tokens == nullptr) == (rows.embeddings == nullptr) || !rows.hidden || (rows.device && rows.tokens) ||
+        rows.count < 1 || rows.pos < 0 || rows.pos > m_.o.max_context - rows.count)
+        return fail("invalid feature rows");
+    if (rows.tokens && !std::all_of(rows.tokens, rows.tokens + rows.count, [&](int32_t t) {
+            return t >= 0 && t < g_.n_vocab;
+        })) return fail("token outside the vocabulary");
+    const int64_t width = m_.wd.head.rows;
+    for (const auto& s : rows.logits)
+        if (s.first < 0 || s.count < 0 || s.first > width - s.count || (s.count && !s.dest))
+            return fail("invalid feature output range");
+    if (auto r = kv_back(rows.pos + rows.count); !r.ok()) return r;
+    const auto stream = st_.stream;
+    const auto caller = static_cast<cudaStream_t>(rows.stream);
+    const auto kind = rows.device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    // The dedicated decoder never runs prompt chunks, so their events can order its caller's stream.
+    if (rows.device && (cudaEventRecord(m_.pre_in, caller) != cudaSuccess ||
+                        cudaStreamWaitEvent(stream, m_.pre_in, 0) != cudaSuccess))
+        return fail("could not wait for feature inputs");
+    struct DrainOnError {
+        cudaStream_t stream;
+        ~DrainOnError() { if (stream) cudaStreamSynchronize(stream); }
+    } drain{stream};
+    std::string err;
+    const size_t H = g_.n_embd;
+    for (int i = 0, n = 0; i < rows.count; i += n) {
+        const auto pos = rows.pos + i;
+        if (auto r = settle(pos); !r.ok()) return r;
+        n = std::min(rows.count - i, kFeatureRows);
+        if (n > 1) {
+            if (!forward_features(m_, st_, rows, i, n, err)) return fail(err);
+            continue;
+        }
+        const auto* token = rows.tokens ? rows.tokens + i : nullptr;
+        const auto p = static_cast<int32_t>(pos);
+        const int32_t pos3[] = {p, p, p};
+        if (!launch_window(m_, st_, token, 1, pos, pos3, err, nullptr, &rows)) return fail(err);
+        if (auto e = cudaMemcpyAsync(rows.hidden + i * H, m_.ws.xn, H * sizeof(float), kind, stream); e != cudaSuccess)
+            return fail(std::string("dense feature hidden: ") + cudaGetErrorString(e));
+        pend_pos_ = pos;
+        pend_T_ = 1;
+    }
+    if (rows.logits[0].count || rows.logits[1].count) {
+        prod(m_, m_.wd.head, m_.ws.xq, st_.logits, 1, stream);
+        if (!cuda_ok("dense feature head", err)) return fail(err);
+        for (const auto& s : rows.logits) {
+            if (!s.count) continue;
+            if (auto e = cudaMemcpyAsync(s.dest, st_.logits + s.first, s.count * sizeof(float), kind, stream); e != cudaSuccess)
+                return fail(std::string("dense feature scores: ") + cudaGetErrorString(e));
+        }
+    }
+    if (rows.device) {
+        if (cudaEventRecord(m_.pre_out, stream) != cudaSuccess || cudaStreamWaitEvent(caller, m_.pre_out, 0) != cudaSuccess)
+            return fail("could not signal feature outputs");
+    } else if (auto e = core::window_sync::host_sync(stream); e != cudaSuccess)
+        return fail(std::string("dense feature output: ") + cudaGetErrorString(e));
+    drain.stream = nullptr;
+    return {};
 }
 
 }  // namespace basalt::dense

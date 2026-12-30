@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdlib>
 
 namespace basalt::kernels::moe {
@@ -169,15 +170,19 @@ __global__ void __launch_bounds__(kMaxExperts) bring_kernel(const int32_t* idx, 
     if (staged) {
         at = taken;
         for (int i = 0; i < e; ++i) at += s_side[i];
-        to = (unsigned long long) stage + (size_t) e * k.blob;
+        to = (unsigned long long) (stage ? stage : k.home) + (size_t) e * k.blob;
     }
-    if (take || staged) {
+    const bool copied = take || (staged && stage);
+    if (copied) {
         c.from[at] = (unsigned long long) k.home + (size_t) e * k.blob;
         c.to[at] = to;
     }
     if (in) now[e] = n_rows > 0 ? to : 0ull;
-    const int copies = __syncthreads_count(take || staged);
-    if (e == 0) *c.n = copies;
+    const int copies = __syncthreads_count(copied);
+    if (e == 0) {
+        *c.n = copies;
+        if (c.total) *c.total += copies;
+    }
     if (!__syncthreads_or(host)) return;
     for (int i = e; i < pairs; i += blockDim.x) h.experts[i] = now[idx[i]] ? -1 : idx[i];
     constexpr int kAhead = 4;   // loads a thread has in flight
@@ -198,6 +203,57 @@ __global__ void __launch_bounds__(kMaxExperts) bring_kernel(const int32_t* idx, 
     __threadfence_system();
     __syncthreads();
     if (e == 0) doorbell_store_release(&h.bell->ring, ++*h.rings);
+}
+
+// A block with a thread an expert. The rows' uses are summed in fixed point, so that the scores do not depend on their order.
+__global__ void __launch_bounds__(kMaxExperts) load_kernel(const int32_t* idx, int rows, int used, int pass, int most, float decay,
+                                                           KeptExperts k, ExpertCopies c, int32_t* left, unsigned long long* now) {
+    __shared__ uint32_t s_uses[kMaxExperts];
+    __shared__ float s_score[kMaxExperts];
+    __shared__ int s_side[kMaxExperts];   // 1: to bring to the card, -1: a slot to take
+    __shared__ unsigned long long s_slot[kMaxExperts];
+    pdl_wait();
+    const int e = threadIdx.x;
+    s_uses[e] = 0;
+    s_side[e] = 0;
+    __syncthreads();
+    if (pass == 0)
+        for (int i = e; i < rows * used; i += blockDim.x)
+            atomicAdd(&s_uses[idx[i]], (uint32_t) (kUse * powf(decay, (float) (rows - 1 - i / used)) + 0.5f));
+    __syncthreads();
+    if (e >= k.n_expert) {
+        __syncthreads();
+        __syncthreads();
+        return;
+    }
+    if (pass == 0) k.scores[e] = k.scores[e] * powf(decay, (float) rows) + (float) s_uses[e] / kUse;
+    const bool need = pass == 0 ? s_uses[e] != 0 : left[e] != 0, kept = k.blobs[e] != 0ull;
+    const float score = s_score[e] = k.scores[e];
+    const int side = s_side[e] = need && !kept ? 1 : kept && !need ? -1 : 0;
+    __syncthreads();
+    int rank = 0, wanted = 0, spare = 0;
+    for (int i = 0; i < k.n_expert; ++i) {
+        wanted += s_side[i] == 1;
+        spare += s_side[i] == -1;
+        rank += s_side[i] == side && (s_score[i] < score || (s_score[i] == score && i < e));
+    }
+    const int n = min(min(wanted, spare), pass == 0 ? k.n_expert : most);
+    if (side == -1 && rank < n) {
+        s_slot[rank] = k.blobs[e];
+        k.blobs[e] = 0ull;
+    }
+    __syncthreads();
+    const bool load = side == 1 && rank < n, here = need && (kept || load);
+    if (load) {
+        c.from[rank] = (unsigned long long) k.home + (size_t) e * k.blob;
+        c.to[rank] = k.blobs[e] = s_slot[rank];
+    }
+    now[e] = here ? k.blobs[e] : 0ull;
+    left[e] = need && !here;
+    if (e == 0) {
+        *c.n = n;
+        if (c.total) *c.total += n;
+    }
 }
 
 // The copies in pieces of one load a thread, dealt out in turn over the grid whatever the copies' number.
@@ -355,12 +411,26 @@ void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds,
     check("moe group");
 }
 
+namespace {
+void check_kept(const char* what, const KeptExperts& k) {
+    if (k.n_expert <= kMaxExperts && k.blob % sizeof(uint4) == 0) return;
+    basalt::log::error("basalt", "moe %s: %d experts of %zu bytes (at most %d, whole 16-byte words)", what, k.n_expert, k.blob, kMaxExperts);
+    std::abort();
+}
+
+void copy(const KeptExperts& k, const ExpertCopies& c, void* stream) {
+    launch_pdl(copy_kernel, dim3(kCopyBlocks), dim3(kCopyThreads), 0, (cudaStream_t) stream, c, (int) (k.blob / sizeof(uint4)));
+    check("moe experts' copies");
+    pdl_state().plain = pdl_state().on ? 1 : 0;
+}
+}  // namespace
+
 void bring_experts(const int32_t* idx, int rows, int used, const float* x, int hidden, const KeptExperts& k, const ExpertCopies& c,
                    uint8_t* stage, const HostShare& h, unsigned long long* now, void* stream) {
     if (rows <= 0) return;
-    if (k.n_expert > kMaxExperts || k.blob % sizeof(uint4) != 0 || (uintptr_t) stage % sizeof(uint4) != 0) {
-        basalt::log::error("basalt", "moe bring_experts: %d experts of %zu bytes to %p (at most %d, whole 16-byte words)", k.n_expert,
-                           k.blob, (void*) stage, kMaxExperts);
+    check_kept("bring_experts", k);
+    if ((uintptr_t) stage % sizeof(uint4) != 0) {
+        basalt::log::error("basalt", "moe bring_experts: a stage at %p (whole 16-byte words)", (void*) stage);
         std::abort();
     }
     const bool shares = h.bell != nullptr;
@@ -368,9 +438,17 @@ void bring_experts(const int32_t* idx, int rows, int used, const float* x, int h
                exp2f(-1.0f / (shares ? kShareRows : kKeepRows)), shares ? kShareGain : -INFINITY, c, stage,
                rows <= h.rows ? h : HostShare{}, now);
     check("moe bring_experts");
-    launch_pdl(copy_kernel, dim3(kCopyBlocks), dim3(kCopyThreads), 0, (cudaStream_t) stream, c, (int) (k.blob / sizeof(uint4)));
-    check("moe bring_experts/copy");
-    pdl_state().plain = pdl_state().on ? 1 : 0;
+    copy(k, c, stream);
+}
+
+void load_experts(const int32_t* idx, int rows, int used, int pass, int most, bool share, const KeptExperts& k, const ExpertCopies& c,
+                  int32_t* left, unsigned long long* now, void* stream) {
+    if (rows <= 0) return;
+    check_kept("load_experts", k);
+    launch_pdl(load_kernel, dim3(1), dim3(k.n_expert <= 256 ? 256 : kMaxExperts), 0, (cudaStream_t) stream, idx, rows, used, pass, most,
+               exp2f(-1.0f / (share ? kShareRows : kKeepRows)), k, c, left, now);
+    check("moe load_experts");
+    copy(k, c, stream);
 }
 
 namespace {

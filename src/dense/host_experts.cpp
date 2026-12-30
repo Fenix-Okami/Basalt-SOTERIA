@@ -23,12 +23,13 @@ struct HostExperts::Impl {
     kernels::moe::HostShare share;
     cpu::NativeFmt fmt;
     size_t blob = 0;
-    int used = 0;
+    int used = 0, window_rows = 1;
     std::unique_ptr<cpu::ExpertPool> pool;
     std::vector<cpu::ExpertJobMulti> jobs;
     struct alignas(64) Act { uint8_t bytes[cpu::kNativeActBytes]; };
     std::vector<Act> acts;      // [rows]
     std::vector<int> job_of;    // [experts]: an expert's job, -1 without one
+    std::atomic<uint64_t> computed{0};
     core::DoorbellNap nap;
     std::thread server;
 
@@ -65,7 +66,8 @@ struct HostExperts::Impl {
         }
         for (int p = 0; p < pairs; ++p)
             if (share.experts[p] >= 0) job_of[(size_t) share.experts[p]] = -1;
-        pool->run_split_multi_native(fmt, jobs.data(), n, pairs == used);
+        pool->run_split_multi_native(fmt, jobs.data(), n, pairs <= window_rows * used);
+        computed.fetch_add((uint64_t) n, std::memory_order_relaxed);
     }
 
     void serve() {
@@ -89,11 +91,12 @@ struct HostExperts::Impl {
 HostExperts::HostExperts(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 HostExperts::~HostExperts() = default;
 
-std::unique_ptr<HostExperts> HostExperts::make(const Geometry& g, int rows, std::string& err) {
+std::unique_ptr<HostExperts> HostExperts::make(const Geometry& g, int rows, int window_rows, std::string& err) {
     auto p = std::make_unique<Impl>();
     if (!cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, g.n_embd, g.moe_ff, p->fmt, err)) return nullptr;
     p->blob = kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
     p->used = g.moe_used;
+    p->window_rows = window_rows;
     p->acts.resize((size_t) rows);
     p->job_of.assign((size_t) g.moe_experts, -1);
     const size_t pairs = (size_t) rows * (size_t) g.moe_used;
@@ -119,5 +122,6 @@ std::unique_ptr<HostExperts> HostExperts::make(const Geometry& g, int rows, std:
 
 const kernels::moe::HostShare& HostExperts::share() const { return impl_->share; }
 void HostExperts::wake() { impl_->nap.wake(); }
+uint64_t HostExperts::computed() const { return impl_->computed.load(std::memory_order_relaxed); }
 
 }  // namespace basalt::dense

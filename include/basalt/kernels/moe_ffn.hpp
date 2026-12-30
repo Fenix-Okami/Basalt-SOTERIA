@@ -57,10 +57,11 @@ struct KeptExperts {
     unsigned long long* blobs = nullptr;   ///< device [n_expert]: an expert's copy on the card, 0 without one
     float* scores = nullptr;               ///< device [n_expert]: the rows that chose it, each worth less with every later row
 };
-/// The copies of one bring_experts call: from and to [n_expert], n [1] (device).
+/// The copies of one bring_experts or load_experts call: from and to [n_expert], n [1] (device).
 struct ExpertCopies {
     unsigned long long *from = nullptr, *to = nullptr;
     int32_t* n = nullptr;
+    unsigned long long* total = nullptr;   ///< device [1]: the sum of n over the calls, null: not counted
 };
 /// The words of a hand-off to the host's processor, in mapped memory. The host answers a changed `ring` by storing it in `done`.
 struct HostBell {
@@ -87,10 +88,10 @@ constexpr int kHostRows = 8;          ///< an expert more rows of a call chose i
 
 /// The experts that the choices idx [rows][used] name and the card does not hold, brought to the call's products. Those of the
 /// highest scores are copied over the kept ones of the lowest that idx does not name; where `h` has a bell, for a gain of more
-/// than kShareGain alone. The others are copied to stage + e * blob, or handed to the host with the rows x [rows][hidden] when
-/// at most kHostRows rows chose them. now [n_expert] (device) gets the address of each expert the rows chose, 0 when the host
-/// computes it (moe_plan and group leave its pairs out). A programmatic dependent (pdl.hpp); the launch after it goes plain,
-/// since a product may read its weights before its pdl_wait.
+/// than kShareGain alone. The others are copied to stage + e * blob (without a stage the products read them at home), or handed
+/// to the host with the rows x [rows][hidden] when at most kHostRows rows chose them. now [n_expert] (device) gets the address of
+/// each expert the rows chose, 0 when the host computes it (moe_plan and group leave its pairs out). A programmatic dependent
+/// (pdl.hpp); the launch after it goes plain, since a product may read its weights before its pdl_wait.
 void bring_experts(const int32_t* idx, int rows, int used, const float* x, int hidden, const KeptExperts& k, const ExpertCopies& c,
                    uint8_t* stage, const HostShare& h, unsigned long long* now, void* stream);
 /// Waits for the host's outputs of the last bring_experts and writes them to their pairs' rows of y [rows * used][hidden], FP32
@@ -99,6 +100,17 @@ void take_shared(const int32_t* idx, int rows, int used, const unsigned long lon
                  void* stream);
 void take_shared_f16(const int32_t* idx, int rows, int used, const unsigned long long* now, const HostShare& h, uint16_t* y, int hidden,
                      void* stream);
+
+/// The experts of many rows' choices idx [rows][used], which may be more than the card keeps, in passes 0, 1, ... Each pass
+/// brings up to `most` of those left to the card (pass 0 as many as have a slot no row needs), those with the lowest scores
+/// first and over those with the lowest scores, and sets now [n_expert] to the addresses of the pass's experts, 0 for the
+/// others (moe_plan leaves them out). Every expert has its pass within load_passes. The scores count as after bring_experts
+/// of each row (`share`: with a host's share). left [n_expert] is the passes' own. The launch after it goes plain.
+constexpr int load_passes(int experts, int slots, int most) {
+    return 1 + (experts > slots ? (experts - slots + most - 1) / most : 0);
+}
+void load_experts(const int32_t* idx, int rows, int used, int pass, int most, bool share, const KeptExperts& k, const ExpertCopies& c,
+                  int32_t* left, unsigned long long* now, void* stream);
 
 /// A decode window's experts on tensor cores (FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width 512
 /// (or 256 for tensor-parallel shards): the normed rows x [rows][hidden] (FP32), moe_plan's groups (expert_plan.hpp;

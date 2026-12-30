@@ -166,6 +166,8 @@ struct Options {
     /// Where layers have slots (Layer::n_slots), the CPU computes the experts not worth a copy. Its arithmetic is its own (W4A8),
     /// so a token's bits then depend on which experts the card holds.
     bool cpu_experts = false;
+    bool feature_rows = false;          ///< the sessions only run Session::features: no prompt chunk's workspaces
+    int head_first = 0;                 ///< the first vocabulary row whose head weights are on the card
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
@@ -196,6 +198,9 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
 /// alone, a few MiB each), counted in the pool's budget beside its pages (core::PooledKv::set_unmapped).
 constexpr uint64_t kSessionGraphs = 32ull << 20;
+/// Of session_bytes, what a session of feature rows (Options::feature_rows) does without: all but one row of logits and,
+/// beside other sessions, the second recurrent state.
+uint64_t feature_session_spared(const Geometry& g, const Options& o);
 /// With the KV pool: the per-position caches of a session on the card that holds layers [o.layer_begin, o.layer_end), each
 /// one's bytes a position in the order the session lays them side by side (core::PooledKv::add_cells): every attention
 /// layer's K and V (and their scales), then the MTP drafter's on the card that holds layer 0.
@@ -280,7 +285,8 @@ int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
 /// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
-/// Device bytes of the stages a start with experts in mapped RAM copies a layer's used blobs to (MoeScratch::stage).
+/// Device bytes of the stages a start with experts in mapped RAM copies a layer's used blobs to (MoeScratch::stage). None with
+/// feature rows, whose layers have a slot for each expert a row uses.
 uint64_t expert_stage_bytes(const Geometry& g, const Options& o);
 /// Device bytes of a layer's Layer::expert_blobs and expert_scores.
 constexpr uint64_t expert_table_bytes(const Geometry& g) { return ((uint64_t) g.moe_experts * 12 + 7) / 8 * 8; }

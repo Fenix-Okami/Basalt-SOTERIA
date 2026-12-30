@@ -39,19 +39,23 @@ ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense
         if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
             copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
     }
-    const uint64_t session = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
+    const uint64_t session = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - dense::feature_session_spared(g, o);
     const uint64_t slots = o.kv_pool && !o.kv_floor ? 1 : (uint64_t) o.sessions;
-    const uint64_t margin = kStartMargin + (platform::gpu_memory_pages() ? kPagedMargin : 0);
-    const uint64_t keep = reserve + margin + copies + dense::pool_spare_bytes(o)
-                          + std::max(dense::shared_bytes(g, o), dense::start_scratch_bytes(g, o, {}))
-                          + slots * (session + dense::kSessionGraphs);
+    // Feature rows run no prompt chunks: they take no more than the start's scratch, and one window's graphs whatever the lines.
+    // Their caller asks for the room it needs itself.
+    const uint64_t margin = kStartMargin + (platform::gpu_memory_pages() && !o.feature_rows ? kPagedMargin : 0);
+    const uint64_t scratch = std::max(o.feature_rows ? 0 : dense::shared_bytes(g, o), dense::start_scratch_bytes(g, o, {}));
+    const uint64_t keep = reserve + margin + copies + dense::pool_spare_bytes(o) + scratch
+                          + slots * session + (o.feature_rows ? 1 : slots) * dense::kSessionGraphs;
     const uint64_t stage = dense::expert_stage_bytes(g, o);
     const int resident = resident_expert_layers(layers, layer, free, keep, stage);
     if (resident == layers) return {layers, 0, copies, 0};
     // Every layer's most used experts serve more of its choices than whole layers of the same size do. That takes all of them in
-    // RAM, and one conversation: its chunks and windows follow each other, so they can share the slots.
-    const bool keeps = o.sessions == 1 && !mtp && layer * (uint64_t) layers <= ram;
-    const int kept = keeps ? kept_experts(layers, g.moe_experts, expert, free, keep + stage) : 0;
+    // RAM, and one conversation: its chunks and windows follow each other, so they can share the slots. The lines of feature rows
+    // follow each other too, and have no stage: a layer keeps at least a row's experts, or none.
+    const bool keeps = o.feature_rows || (o.sessions == 1 && !mtp && layer * (uint64_t) layers <= ram);
+    int kept = keeps ? kept_experts(layers, g.moe_experts, expert, free, keep + stage) : 0;
+    if (o.feature_rows && kept < g.moe_used) kept = 0;
     return {kept > 0 ? 0 : resident, kept, copies, stage};
 }
 

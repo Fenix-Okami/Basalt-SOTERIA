@@ -45,6 +45,23 @@ using namespace session_detail;
 // The session's own window graphs gone (session.cpp).
 void drop_graphs(SessionState& st);
 
+/// The rows of a prediction module, each with the bits of a window of its own. Supply host tokens or FP32 embeddings.
+/// Return every normalized hidden row and up to two ranges of the last row's resident FP8 head.
+struct FeatureRows {
+    int64_t pos = 0;
+    int count = 0;
+    const int32_t* tokens = nullptr;
+    const float* embeddings = nullptr;
+    float* hidden = nullptr;
+    struct Slice { int first = 0, count = 0; float* dest = nullptr; };
+    Slice logits[2]{};      ///< from the head's first row on the card (Options::head_first)
+    bool device = false;    ///< all floats in device memory, ordered on the caller's CUDA stream
+    void* stream = nullptr;
+};
+
+/// Runs rows [at, at + T) of `rows`, 2 to kFeatureRows of them, and leaves the last one normed in the window's xq.
+bool forward_features(Model& m, SessionState& st, const FeatureRows& rows, int at, int T, std::string& err);
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(Model& m) : m_(m), g_(m.g) {}
@@ -156,6 +173,18 @@ public:
     Result copy_logits(int row, float* out) override;
     /// Single-session decode with the normalized final hidden row used by external output heads.
     Result decode_hidden(const model::DecodeRequest& r, float* hidden);
+    /// Dedicate the session to one-row feature windows.
+    Result prepare_features();
+    Result features(const FeatureRows& rows);
+    /// One row for each of lines[0 .. rows.count), distinct sessions of a model, line k's at position pos[k]: rows of
+    /// device embeddings, hidden states and logits (both slices of a line side by side).
+    static Result feature_lines(Session* const* lines, const int64_t* pos, const FeatureRows& rows);
+    /// The recurrent state after the first `pos` feature rows, the last ones read. Their KV cells stay in place.
+    Result keep_features(int64_t pos, std::vector<uint8_t>& state);
+    /// Back to a kept state. Its rows' KV cells must still be the ones it was kept with.
+    Result rewind_features(const std::vector<uint8_t>& state);
+    /// Experts copied from host memory to the card for the model's windows, and computed by the CPU.
+    Result expert_use(uint64_t& copied, uint64_t& computed);
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
