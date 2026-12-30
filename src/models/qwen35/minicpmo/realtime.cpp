@@ -27,6 +27,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Rows = std::vector<float>;
 enum Event : uint32_t { Ready = 1, Listen, Text, Audio, Final, Done, Cut };
+enum Order : uint32_t { Reply, Stop, Wait };  // for a second of input: may reply, stops the reply, only listens
 constexpr float kSpeakAbove = 0.3f;   // OpenBMB's: a new reply starts when speaking is likelier than this
 constexpr size_t kUnitTokens = 18;    // a second's words at most
 std::FILE* wire = nullptr;
@@ -160,9 +161,6 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     emit(Ready, (uint32_t) pos);
 
     bool speaking = false;
-    // Until the first second with sound or a picture there is nothing to reply to. Exact silence, such as a muted
-    // microphone, could start a reply all the same: the model then repeats the words of its voice's recording.
-    bool opening = true;
     Picker picker;
     Rows logits(tok.vocab_size());
     Rows pcm(16000);
@@ -170,15 +168,13 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     int turn_units = 0;
     uint32_t header[3];
     while (std::fread(header, sizeof(header), 1, stdin) == 1) {
-        const auto [seq, cut, size] = header;
+        const auto [seq, order, size] = header;
         if (!seq) break;
+        const bool cut = order == Stop;
         if (size > 2 * 1024 * 1024) throw std::runtime_error("oversize video frame");
         receive(pcm.data(), pcm.size() * sizeof(float));
-        float peak = 0;
-        for (float x : pcm) {
+        for (float x : pcm)
             if (!std::isfinite(x) || std::abs(x) > 4) throw std::runtime_error("invalid input audio");
-            peak = std::max(peak, std::abs(x));
-        }
         jpeg.resize(size);
         receive(jpeg.data(), size);
         if (media.failed()) throw std::runtime_error("speech synthesis failed");
@@ -218,7 +214,7 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
         decode(spoken_slot);
         const float p = 1.0f / (1.0f + std::exp(logits[kListen] - logits[kSpeak]));
         int stop = kListen;
-        if (cut || opening || !(speaking || p > kSpeakAbove)) {
+        if (order != Reply || !(speaking || p > kSpeakAbove)) {
             emit(Listen, seq);
         } else {
             decode(kSpeak);
@@ -252,7 +248,6 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
                 media.unit(seq, ids, hidden, final);
             }
         }
-        opening = opening && peak == 0 && !size;
         // Close the unit in the next prefill to avoid three separate GPU launches.
         input.token(stop);
         input.text("</ai_spoken_slot></unit>");

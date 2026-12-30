@@ -59,8 +59,8 @@ uv pip install --python voice-env --no-deps minicpmo-utils==2.0.7
 .\voice-env\Scripts\python.exe tools\convert\minicpmo_voice.py "$models\voice-tools\assets\ref_audio_en.wav" "OpenBMB English" --assets "$models\voice-tools\assets\token2wav_causal_vocoder" --omni $omni --media-dir $media
 ```
 
-Use 10 to 15 seconds if you can. With a short recording, the model may open a quiet call by
-repeating the words of the recording. A longer one makes a larger cache, about 35 MB a second,
+Use 10 to 15 seconds if you can. With a short recording, the model is more likely to repeat the
+words of the recording when nobody speaks. A longer one makes a larger cache, about 35 MB a second,
 which takes VRAM from the model.
 
 ## Serve text chat

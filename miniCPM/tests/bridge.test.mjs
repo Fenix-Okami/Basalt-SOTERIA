@@ -77,6 +77,24 @@ test('busy GPU and second session refuse to launch, disconnect releases the sess
   assert.equal((await (await fetch(fake.origin+'/health')).json()).state,'ready');
 });
 
+test('a call only listens until someone speaks, even quietly',async t => {
+  const fake = await fixture(t);
+  const {send, next} = await open(t,fake);
+  await next('session.created');
+  const append = async (level, samples) => {
+    const audio = Buffer.alloc(64000);
+    for (let i=0; i<samples; ++i) audio.writeFloatLE(level,i*4);
+    send({type:'input.append',input:{audio:audio.toString('base64')}});
+    await next('response.metrics');
+  };
+  await append(0,0);
+  await append(.004,16000);  // room noise
+  await append(.5,1600);     // a click
+  await append(.01,3200);    // quiet speech
+  await append(0,0);
+  assert.deepEqual(fake.engines[0].units.map(unit => unit.cut),[2,2,2,0,0]);
+});
+
 test('binary PCM round trip, speech interruption and malformed audio',async t => {
   const fake = await fixture(t);
   const {send, next} = await open(t,fake);

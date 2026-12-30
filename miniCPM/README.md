@@ -107,7 +107,7 @@ Start a new session at the limit.
 
 The model listens, decides, writes and speaks in steps of one second, so some delay is part of
 how it works: it notices the end of a question at the next step, and the first step's words are
-often too few to make a sound. The first step of a session only listens. On an RTX 5070 Ti with
+often too few to make a sound. A session only listens until someone speaks. On an RTX 5070 Ti with
 nothing else running, a step takes about 0.2 seconds with sound alone and 0.35 seconds with a
 frame, and a reply is heard a little over two seconds after the question ends. Another program
 that takes much video memory during a session makes replies stall until it gives the memory back.

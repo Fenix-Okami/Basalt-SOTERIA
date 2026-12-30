@@ -8,8 +8,11 @@ function parseMedia(data, max) {
   return b;
 }
 
-function voiced(audio) {
-  // Require sustained near-field speech to interrupt a playing reply. Ignore isolated clicks.
+// How loud speech has to be, as the RMS of 20 ms: near the microphone to interrupt a playing reply, quieter to open a call.
+const kInterrupts = 0.021, kOpens = 0.007;
+
+function voiced(audio, level) {
+  // Require sustained speech. Ignore isolated clicks.
   let loud = 0;
   for (let at = 0; at + 1280 <= audio.length; at += 1280) {
     let power = 0;
@@ -18,7 +21,7 @@ function voiced(audio) {
       if (!Number.isFinite(x) || Math.abs(x) > 4) throw Error('Invalid PCM');
       power += x*x;
     }
-    if (power > 320 * 0.021 * 0.021) ++loud;
+    if (power > 320 * level * level) ++loud;
   }
   return loud >= 7;
 }
@@ -38,7 +41,7 @@ export function attachBridge({availability, launch, voices}) {
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));
     };
     let child, ready = false, closed = false, running = false, owned = false, loadTimer;
-    let seq = 0, ignoreBefore = 0, playingUntil = 0, speaking = false, pending = [];
+    let seq = 0, ignoreBefore = 0, playingUntil = 0, speaking = false, opened = false, pending = [];
     let lastSeen = Date.now();
     const frames = new Map();
     const timer = setInterval(() => {
@@ -70,7 +73,7 @@ export function attachBridge({availability, launch, voices}) {
       running = true;
       const h = Buffer.alloc(12);
       h.writeUInt32LE(item.seq);
-      h.writeUInt32LE(+item.cut, 4);
+      h.writeUInt32LE(item.cut ? 1 : item.opened ? 0 : 2, 4);
       h.writeUInt32LE(item.pic.length, 8);
       child.stdin.write(Buffer.concat([h, item.audio, item.pic]));
     }
@@ -170,7 +173,9 @@ export function attachBridge({availability, launch, voices}) {
       if (audio.length < 64000) audio = Buffer.concat([audio],64000);
       const video = mode === 'omni' && data.video_frames?.[0];
       const pic = video ? parseMedia(video, 2 * 1024 * 1024) : Buffer.alloc(0);
-      const speech = voiced(audio);
+      const speech = voiced(audio, kInterrupts);
+      // Until someone speaks there is nothing to reply to, and the model may repeat the words of its voice's recording.
+      opened ||= voiced(audio, kOpens);
       const cut = speech && (speaking || Date.now() < playingUntil);
       ++seq;
       const input_id = typeof data.input_id === 'string' ? data.input_id.slice(0,128) : 'input_' + seq;
@@ -191,7 +196,7 @@ export function attachBridge({availability, launch, voices}) {
         else if (!speech) return;
         else if (pending.length >= 12) return fail('The GPU cannot keep up with speech. Retry with video off.');
       }
-      pending.push({audio,pic,seq,speech,cut});
+      pending.push({audio,pic,seq,speech,cut,opened});
       pump();
     }
     ws.on('message', async (bytes, binary) => {
