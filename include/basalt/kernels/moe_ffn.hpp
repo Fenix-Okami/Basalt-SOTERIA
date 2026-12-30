@@ -46,6 +46,14 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 /// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.
 void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
 
+/// The blobs a call uses, copied from mapped host memory to the card, where its products read them at the card's own rate: blob i,
+/// at address src[i], to stage + i * bytes for each i < n whose run [bounds[i], bounds[i + 1]) holds a pair. A chunk passes its
+/// layer's blob addresses and group's bounds; a window moe_plan's ptr and start with `count` its n_groups (device [1]: the runs
+/// from *count on are not read). `bytes` is a multiple of 16. A programmatic dependent (pdl.hpp); the launch after it goes
+/// plain, since a product may read its weights before its pdl_wait.
+void stage_experts(const unsigned long long* src, const int32_t* bounds, const int32_t* count, int n, size_t bytes, uint8_t* stage,
+                   void* stream);
+
 /// A decode window's experts on tensor cores (FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width 512
 /// (or 256 for tensor-parallel shards): the normed rows x [rows][hidden] (FP32), moe_plan's groups (expert_plan.hpp;
 /// blobs: each expert's address), then h [entry][ff] (at xh_pos) and y [pair][hidden] (FP32, the pair p = t * n_used + k).

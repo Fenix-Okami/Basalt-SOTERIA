@@ -581,12 +581,14 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = il < resident_ ? experts_dev_ + (uint64_t) il * layer_bytes_
-                               : experts_mapped_ + (uint64_t) (il - resident_) * layer_bytes_;
+    L.experts_mapped = il >= resident_;
+    L.experts = L.experts_mapped ? experts_mapped_ + (uint64_t) (il - resident_) * layer_bytes_
+                                 : experts_dev_ + (uint64_t) il * layer_bytes_;
     return L.router != nullptr;
 }
 
-// Place whole layers in device or mapped host memory. Both use the same router and NVFP4 kernels.
+// Place whole layers in device or mapped host memory. Both use the same router and NVFP4 kernels, which read a mapped layer's
+// experts from their copies on the device (dense::MoeScratch::stage).
 bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, int resident, std::string& err) {
     core::ModelFile file;
     core::ModelSources srcs;

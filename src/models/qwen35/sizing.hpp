@@ -18,6 +18,7 @@ uint64_t weight_bytes(const TensorInfo& t);
 struct ExpertPlan {
     int resident;
     uint64_t copies;
+    uint64_t stage;   ///< dense::expert_stage_bytes, 0 with every layer on the card
 };
 
 /// Room after the dense weights, before loading experts. Used by the dry run and the actual load.

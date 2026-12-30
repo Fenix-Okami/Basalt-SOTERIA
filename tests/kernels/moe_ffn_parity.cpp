@@ -6,6 +6,8 @@
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 2 to 160 rows, under PDL, and at the
 //     F=256 tensor-parallel shard width.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
+//   - stage_experts: the used blobs of page-locked RAM byte for byte on the card and no other place written, for a chunk's and a
+//     window's runs; the products over the copies bitwise those over blobs on the card, plain and under PDL.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
@@ -313,15 +315,16 @@ int main(int argc, char** argv) {
         // rows t0 .. t0 + n of x_dev with the choices gi: y [n * K][H], h by pair [n * K][ff_cur] (unscrambled)
         auto run_for = [&](const moe::Experts& ex_cur, const unsigned long long* dtb_cur, const float* x_dev, int ff_cur,
                            int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
-                           bool pdl = false, bool first_plain = false) {
+                           bool pdl = false, bool first_plain = false, uint8_t* stage = nullptr, const unsigned long long* places = nullptr) {
             int32_t* dgi = up(gi);
             CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
             CK(cudaMemsetAsync(th, 0, (size_t) n * K * ff_cur * 2, nullptr));
             CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
             basalt::kernels::moe_plan(dgi, n, K, E, dtb_cur, tptr, tst, tng, tdst, ttok, nullptr);
-            const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
+            const moe::TilePlan tp{stage ? places : tptr, tst, tng, tdst, ttok, n * K};
             {
                 basalt::kernels::PdlScope ps(pdl, first_plain);
+                if (stage) moe::stage_experts(tptr, tst, tng, E, ex_cur.blob, stage, nullptr);
                 moe::gate_up_tile(ex_cur, tp, x_dev + (size_t) t0 * H, n, xh, th, nullptr);
                 moe::down_tile(ex_cur, tp, th, ty, nullptr);
             }
@@ -607,6 +610,102 @@ int main(int argc, char** argv) {
             fails += bad_256 != 0;
             cudaFree(dtb256); cudaFree(dexp256);
         }
+        }
+        // the blobs in page-locked RAM, copied to the card by stage_experts
+        std::printf("stage_experts (blobs in mapped RAM, their copies on the card):\n");
+        {
+            uint8_t *ram, *mapped, *stage;
+            CK(cudaHostAlloc(&ram, hexperts.size(), cudaHostAllocMapped));
+            CK(cudaHostGetDevicePointer(&mapped, ram, 0));
+            std::memcpy(ram, hexperts.data(), hexperts.size());
+            CK(cudaMalloc(&stage, hexperts.size()));
+            std::vector<unsigned long long> tm(E), ts(E);
+            for (int e = 0; e < E; ++e) {
+                tm[(size_t) e] = (unsigned long long) (uintptr_t) (mapped + (size_t) e * blob);
+                ts[(size_t) e] = (unsigned long long) (uintptr_t) (stage + (size_t) e * blob);
+            }
+            unsigned long long *dtm = up(tm), *dts = up(ts);
+            int32_t *rb, *rt, *rd, *re;
+            CK(cudaMalloc(&rb, (E + 1) * 4)); CK(cudaMalloc(&rt, (size_t) PW * 4)); CK(cudaMalloc(&rd, (size_t) PW * 4)); CK(cudaMalloc(&re, (size_t) PW * 4));
+            constexpr int kEmpty = 0xA5;
+            // place i holds the blob of expert who[i], or nothing (-1)
+            auto wrong_places = [&](const std::vector<int>& who) {
+                const auto got = down_(stage, hexperts.size());
+                const std::vector<uint8_t> empty(blob, (uint8_t) kEmpty);
+                int wrong = 0;
+                for (int i = 0; i < E; ++i)
+                    wrong += std::memcmp(&got[(size_t) i * blob], who[(size_t) i] < 0 ? empty.data() : &hexperts[(size_t) who[(size_t) i] * blob], blob) != 0;
+                return wrong;
+            };
+            int bad_s = 0;
+            for (const auto& [n, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, 12}, {RW_EXT, E}}) {
+                const auto gi = choices_from(rng_ext, n, spread);
+                std::vector<int> chunk(E, -1), window(E, -1);
+                for (const int32_t e : gi) chunk[(size_t) e] = e;
+                int used = 0;
+                for (const int e : chunk)
+                    if (e >= 0) window[(size_t) used++] = e;   // a group per used expert, in expert order
+                int32_t* dgi = up(gi);
+                CK(cudaMemset(stage, kEmpty, hexperts.size()));
+                moe::group(dgi, n, K, E, rb, rt, rd, re, nullptr);
+                moe::stage_experts(dtm, rb, nullptr, E, blob, stage, nullptr);
+                CK(cudaDeviceSynchronize());
+                const int wc = wrong_places(chunk);
+                CK(cudaMemset(stage, kEmpty, hexperts.size()));
+                basalt::kernels::moe_plan(dgi, n, K, E, dtm, tptr, tst, tng, tdst, ttok, nullptr);
+                moe::stage_experts(tptr, tst, tng, E, blob, stage, nullptr);
+                CK(cudaDeviceSynchronize());
+                const int ww = wrong_places(window);
+                std::vector<float> y0, h0, y1, h1, y2, h2;
+                run_for(ex, dtb, dgx_ext, F, 0, n, gi, y0, h0);
+                CK(cudaMemset(stage, kEmpty, hexperts.size()));
+                run_for(ex, dtm, dgx_ext, F, 0, n, gi, y1, h1, false, false, stage, dts);
+                CK(cudaMemset(stage, kEmpty, hexperts.size()));
+                basalt::kernels::pdl_count() = 0;
+                run_for(ex, dtm, dgx_ext, F, 0, n, gi, y2, h2, true, false, stage, dts);
+                const long launched = basalt::kernels::pdl_count(), expected = skips_rows(n) ? 2 : 3;   // the copy, not the product after it
+                const bool plain = !std::memcmp(y1.data(), y0.data(), y0.size() * 4) && !std::memcmp(h1.data(), h0.data(), h0.size() * 4);
+                const bool early = launched == expected && !std::memcmp(y2.data(), y0.data(), y0.size() * 4) && !std::memcmp(h2.data(), h0.data(), h0.size() * 4);
+                std::printf("  %3d rows, %3d experts: %d places of a chunk's and %d of a window's wrong; products plain %s, PDL %s (%ld/%ld pdl)\n",
+                            n, used, wc, ww, plain ? "bitwise equal" : "DIFFER", early ? "bitwise equal" : "DIFFER", launched, expected);
+                bad_s += wc + ww + !plain + !early;
+                cudaFree(dgi);
+            }
+            fails += bad_s != 0;
+            std::printf("microbench, blobs in mapped RAM, per call:\n");
+            for (const int rows : {1, 4, 16, 128}) {
+                const auto gi = choices_from(rng_ext, rows, E);
+                std::vector<int32_t> d(gi);
+                std::sort(d.begin(), d.end());
+                const double bytes = (double) (std::unique(d.begin(), d.end()) - d.begin()) * (double) blob;
+                int32_t* dgi = up(gi);
+                auto time1 = [&](auto&& fn) {
+                    cudaEvent_t a, b;
+                    cudaEventCreate(&a); cudaEventCreate(&b);
+                    fn();
+                    cudaEventRecord(a);
+                    for (int i = 0; i < 10; ++i) fn();
+                    cudaEventRecord(b);
+                    cudaEventSynchronize(b);
+                    float ms;
+                    cudaEventElapsedTime(&ms, a, b);
+                    cudaEventDestroy(a); cudaEventDestroy(b);
+                    return 100.0 * ms;
+                };
+                auto products = [&](const unsigned long long* at) {
+                    const moe::TilePlan tp{at, tst, tng, tdst, ttok, rows * K};
+                    moe::gate_up_tile(ex, tp, dgx_ext, rows, xh, th, nullptr);
+                    moe::down_tile(ex, tp, th, ty, nullptr);
+                };
+                basalt::kernels::moe_plan(dgi, rows, K, E, dtm, tptr, tst, tng, tdst, ttok, nullptr);
+                const auto copy = [&] { moe::stage_experts(tptr, tst, tng, E, blob, stage, nullptr); };
+                const double tc = time1(copy), ts1 = time1([&] { copy(); products(dts); }), tp1 = time1([&] { products(tptr); });
+                std::printf("  %3d rows (%5.1f MB): copy %8.1f us %5.1f GB/s; copy and products %8.1f us, products in place %8.1f us\n", rows,
+                            bytes * 1e-6, tc, bytes / tc * 1e-3, ts1, tp1);
+                cudaFree(dgi);
+            }
+            cudaFreeHost(ram);
+            cudaFree(stage); cudaFree(dtm); cudaFree(dts); cudaFree(rb); cudaFree(rt); cudaFree(rd); cudaFree(re);
         }
         cudaFree(dgx_ext);
         cudaFree(dtb); cudaFree(dgx); cudaFree(xh); cudaFree(th); cudaFree(ty); cudaFree(tptr); cudaFree(tst); cudaFree(tng);

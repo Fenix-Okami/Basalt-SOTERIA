@@ -8,11 +8,15 @@ namespace basalt::models::qwen35 {
 
 constexpr uint64_t kStartMargin = 512ull << 20;
 
-/// Keep only whole layers on the device, counting the allocator's last partial page.
-constexpr int resident_expert_layers(int layers, uint64_t bytes, uint64_t free, uint64_t keep) {
-    if (!bytes || free <= keep) return 0;
-    while (layers > 0 && core::cuda_malloc_bytes(bytes * (uint64_t) layers) > free - keep) --layers;
-    return layers;
+/// Keep only whole layers on the device, counting the allocator's last partial page. Layers left in RAM are read through a
+/// stage of `stage` bytes on the device, which then stays free beside `keep`.
+constexpr int resident_expert_layers(int layers, uint64_t bytes, uint64_t free, uint64_t keep, uint64_t stage) {
+    const auto fit = [&](uint64_t taken) {
+        int n = bytes && free > taken ? layers : 0;
+        while (n > 0 && core::cuda_malloc_bytes(bytes * (uint64_t) n) > free - taken) --n;
+        return n;
+    };
+    return fit(keep) == layers ? layers : fit(keep + stage);
 }
 
 inline std::string session_refusal(int sessions, int64_t context, uint64_t need, uint64_t reserve, uint64_t free) {

@@ -449,6 +449,9 @@ bool Model::ensure_chunk(std::string& err, bool is_stage) {
 }
 
 namespace {
+// The blobs of one layer's experts.
+size_t expert_layer_bytes(const Geometry& g) { return (size_t) g.moe_experts * kernels::moe::blob_bytes(g.n_embd, g.moe_ff); }
+
 // The bytes moe_scratch reserves for R rows.
 size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
@@ -494,7 +497,23 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.n_groups = arena.take<int32_t>(1);
     return ms.n_groups != nullptr;
 }
+
+// The stages of a model whose experts lie in mapped RAM, in part or whole: a prompt chunk's and a decode window's.  A lone
+// session's chunks and windows follow each other and share one; with more a chunk reads beside other slots' windows.
+bool moe_stages(Model& m) {
+    const auto mapped = [](const Layer& L) { return L.experts_mapped; };
+    if (!std::any_of(m.w.layers.begin(), m.w.layers.end(), mapped) && !(m.w.mtp.present && mapped(m.w.mtp.layer))) return true;
+    const size_t bytes = expert_layer_bytes(m.g);
+    if (!m.moe_stage.reserve(bytes) || (m.o.sessions > 1 && !m.wmoe_stage.reserve(bytes))) return false;
+    m.moe.stage = (uint8_t*) m.moe_stage.take_bytes(bytes);
+    m.wmoe.stage = m.o.sessions > 1 ? (uint8_t*) m.wmoe_stage.take_bytes(bytes) : m.moe.stage;
+    return true;
+}
 }  // namespace
+
+uint64_t expert_stage_bytes(const Geometry& g, const Options& o) {
+    return (o.sessions > 1 ? 2 : 1) * core::cuda_malloc_bytes(expert_layer_bytes(g));
+}
 
 uint64_t position_bytes(const Geometry& g, const Options& o) {
     int n_attn = 0;
@@ -678,7 +697,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
-                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
+                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false) || !moe_stages(*m))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }

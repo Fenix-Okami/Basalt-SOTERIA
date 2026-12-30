@@ -122,6 +122,10 @@ struct MoeScratch {
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
+    // with a layer's experts in mapped RAM: room on the card for a layer's blobs, where the ones a call uses are copied before its
+    // products read them, and the address of each place [experts] (a window's: its group g lies at place g)
+    uint8_t* stage = nullptr;
+    const unsigned long long* places = nullptr;
 };
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
@@ -167,7 +171,7 @@ public:
     Weights w;
     Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
-    Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
+    Arena dec_arena, pre_arena, moe_arena, wmoe_arena, moe_stage, wmoe_stage;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)

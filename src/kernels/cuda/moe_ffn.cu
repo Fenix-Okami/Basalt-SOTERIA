@@ -15,6 +15,7 @@ namespace {
 
 constexpr int kMaxExperts = 512;       // top_k's shared probabilities
 constexpr int kMaxUsed = 16;
+constexpr int kStageBlocks = 384, kStageThreads = 256;   // stage_experts: enough loads in flight to fill the bus
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -108,6 +109,25 @@ __global__ void __launch_bounds__(1024) group_kernel(const int32_t* __restrict__
         tok[at] = i / n_used;
         dst[at] = i;
         exp[at] = e;
+    }
+}
+
+// The used blobs in pieces of one load a thread, dealt out in turn over the grid whatever the blobs' number. What the kernel
+// before writes (src, bounds, count) is not __restrict__: such a load may be moved above the wait.
+__global__ void __launch_bounds__(kStageThreads) stage_kernel(const unsigned long long* src, const int32_t* bounds, const int32_t* count,
+                                                              int n, int words, uint4* stage) {
+    pdl_wait();
+    const int runs = count ? *count : n, pieces = (words + kStageThreads - 1) / kStageThreads;
+    int at = blockIdx.x;   // the block's next piece, counted from blob i's first
+    for (int i = 0; i < runs; ++i) {
+        if (bounds[i + 1] == bounds[i]) continue;
+        const uint4* from = reinterpret_cast<const uint4*>(src[i]);
+        uint4* to = stage + (size_t) i * words;
+        for (; at < pieces; at += gridDim.x) {
+            const int w = at * kStageThreads + threadIdx.x;
+            if (w < words) to[w] = from[w];
+        }
+        at -= pieces;
     }
 }
 
@@ -211,6 +231,19 @@ void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds,
     }
     group_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(idx, T * n_used, n_used, n_expert, bounds, tok, dst, exp);
     check("moe group");
+}
+
+void stage_experts(const unsigned long long* src, const int32_t* bounds, const int32_t* count, int n, size_t bytes, uint8_t* stage,
+                   void* stream) {
+    if (n <= 0) return;
+    if (bytes % sizeof(uint4) != 0 || (uintptr_t) stage % sizeof(uint4) != 0) {
+        basalt::log::error("basalt", "moe stage_experts: blobs of %zu bytes at %p (whole 16-byte words)", bytes, (void*) stage);
+        std::abort();
+    }
+    launch_pdl(stage_kernel, dim3(kStageBlocks), dim3(kStageThreads), 0, (cudaStream_t) stream, src, bounds, count, n,
+               (int) (bytes / sizeof(uint4)), reinterpret_cast<uint4*>(stage));
+    check("moe stage_experts");
+    pdl_state().plain = pdl_state().on ? 1 : 0;
 }
 
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,

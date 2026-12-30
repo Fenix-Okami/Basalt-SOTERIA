@@ -159,24 +159,24 @@ bool decode_drafter(Model& m, std::string& err) {
 // decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
 // models read the weights as they are.
 bool decode_planes(Model& m, std::string& err) {
-    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
+    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans, and their stage's
         const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
-        auto table = [&](Layer& L) {
-            if (!L.experts) return true;
+        auto table = [&](const uint8_t* blobs, const unsigned long long*& at) {
+            if (!blobs) return true;
             std::vector<unsigned long long> t(E);
-            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (blobs + e * blob);
             void* p = nullptr;
             if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (p) cudaFree(p);
                 return false;
             }
             m.owned.push_back(p);
-            L.expert_blobs = (const unsigned long long*) p;
+            at = (const unsigned long long*) p;
             return true;
         };
-        bool ok = true;
-        for (Layer& L : m.w.layers) ok = ok && table(L);
-        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer);
+        bool ok = table(m.wmoe.stage, m.wmoe.places);
+        for (Layer& L : m.w.layers) ok = ok && table(L.experts, L.expert_blobs);
+        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer.experts, m.w.mtp.layer.expert_blobs);
         if (!ok) {
             err = m.o.arch + ": out of device memory for the experts' tables";
             return false;

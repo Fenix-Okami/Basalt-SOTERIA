@@ -35,7 +35,9 @@ ExpertPlan expert_plan(const GgufFile& gg, const dense::Geometry& g, const dense
     const uint64_t keep = reserve + kStartMargin + copies + dense::pool_spare_bytes(o)
                           + std::max(dense::shared_bytes(g, o), dense::start_scratch_bytes(g, o, {}))
                           + slots * (session + dense::kSessionGraphs);
-    return {resident_expert_layers(layers, layer, free, keep), copies};
+    const uint64_t stage = dense::expert_stage_bytes(g, o);
+    const int resident = resident_expert_layers(layers, layer, free, keep, stage);
+    return {resident, copies, resident < layers ? stage : 0};
 }
 
 // gpu-mode split (plan_cards, split_spec): the layers cut by the shares over each layer's weights and cells, every card
@@ -132,13 +134,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (on_card(t.name, o, 0, g.n_layers)) c.weights += weight_bytes(t);
     c.weights = core::cuda_malloc_bytes(c.weights);
     const bool mtp = o.drafter == dense::Drafter::Mtp;
-    uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
+    uint64_t copies = 0, stage = 0;   // the forms and the experts' stage make_model adds once the start's checks below have passed
     if (moe) {
         const auto plan = expert_plan(gg, g, o, c.free > c.weights ? c.free - c.weights : 0, c.reserve);
         const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         c.weights += core::cuda_malloc_bytes(layer * plan.resident);
         p.host.pinned += layer * (g.n_layers + (mtp ? 1 : 0) - plan.resident);
         copies = plan.copies;
+        stage = plan.stage;
     }
     if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
         for (const TensorInfo& t : gg.tensors()) {
@@ -154,7 +157,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     if (const TensorInfo* te = gg.find("token_embd.weight")) p.host.pinned += tensor_payload_bytes(*te);   // mapped host memory
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident);
-    c.workspace = dense::start_scratch_bytes(g, o, bd);
+    c.workspace = dense::start_scratch_bytes(g, o, bd) + stage;
     const uint64_t reserve = c.reserve;
     c.reserve += dense::pool_spare_bytes(o);   // the KV pool leaves it free beside the reserve
     c.kv_per_token = dense::position_bytes(g, o);

@@ -68,6 +68,7 @@ struct Layer {
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
+    bool experts_mapped = false;   ///< the expert blobs reside in page-locked host memory
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
 
@@ -273,6 +274,8 @@ int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
 /// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
+/// Device bytes of the stages a start with experts in mapped RAM copies a layer's used blobs to (MoeScratch::stage).
+uint64_t expert_stage_bytes(const Geometry& g, const Options& o);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

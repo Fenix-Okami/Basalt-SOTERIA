@@ -95,9 +95,10 @@ experts per token. Its vocabulary has 248,168 entries.
 
 The 19.58 GiB pack exceeds a 16 GiB card's capacity. Basalt places as many whole layers of
 routed experts as fit after reserving session memory, then uses page-locked system RAM for
-the remainder. The GPU reads those weights over PCIe. On an RTX 5070 Ti the combined test
-placed 18 layers of experts on the card and 22 in mapped RAM. Placement varies with free
-memory. Leave RAM for the embedding, media components and buffers as well.
+the remainder. For a layer in RAM, the GPU first copies the experts its tokens chose over PCIe
+into a buffer that holds one layer's experts, then computes from there. On an RTX 5070 Ti the
+combined test placed 18 layers of experts on the card and 22 in mapped RAM. Placement varies
+with free memory. Leave RAM for the embedding, media components and buffers as well.
 
 ## Verify
 
