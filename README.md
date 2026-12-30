@@ -4,6 +4,9 @@ This independent fork of [Basalt](https://github.com/jesdga95/basalt) runs the
 [MiniCPM-o 5.5 NVFP4 language model](docs/models/minicpm-o-5_5.md) in Basalt on Blackwell.
 Use `basalt serve` for text chat or the optional `basalt-minicpmo` command for image and
 audio input and spoken replies. The latter links OpenBMB's CPU media components.
+For offline text-to-speech, [Fish Audio Drama 3](docs/models/drama-3.md) uses a single
+NVFP4 pack with Basalt's native decoder and Fish's codebook tower and waveform codec.
+Built with Fish Audio.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
