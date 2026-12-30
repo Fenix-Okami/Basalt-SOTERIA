@@ -2,6 +2,7 @@
 // messages cross the child process pipes. The media library never loads an LLM.
 #include "realtime.hpp"
 #include "media.hpp"
+#include "picker.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
@@ -27,8 +28,8 @@ using Clock = std::chrono::steady_clock;
 using Rows = std::vector<float>;
 using Frames = std::vector<Rows>;
 enum Event : uint32_t { Ready = 1, Listen, Text, Audio, Final, Done, Cut };
-constexpr int kListen = 248102, kSpeak = 248103, kInterrupt = 248104;
-constexpr int kChunkEnd = 248114, kSpeechEnd = 248116, kTurnEnd = 248143;
+constexpr float kSpeakAbove = 0.3f;   // OpenBMB's: a new reply starts when speaking is likelier than this
+constexpr size_t kUnitTokens = 18;    // a second's words at most
 std::FILE* wire = nullptr;
 std::mutex writes;
 
@@ -127,6 +128,7 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     emit(Ready, (uint32_t) pos);
 
     bool speaking = false;
+    Picker picker;
     std::future<Frames> vision;
     Rows logits(tok.vocab_size());
     Rows pcm(16000);
@@ -170,36 +172,32 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
         const auto encoded = Clock::now();
         input.prefill(session, pos);
         const auto prefilled = Clock::now();
-        const auto decode = [&](int32_t id, float* hidden, bool scores = false) {
+        const auto decode = [&](int32_t id, float* hidden = nullptr) {
             model::DecodeRequest r;
             r.tokens = &id;
             r.n_tokens = 1;
             r.pos = pos++;
-            int32_t next = -1;
-            if (scores) r.logits = logits.data();
-            else r.next_token = &next;
+            r.logits = logits.data();
             check(hidden ? session.decode_hidden(r, hidden) : session.decode_window(r));
-            return next;
         };
         // First prediction in an O5 unit is a binary listen/speak decision.
         constexpr int spoken_slot = 248159;
         if (tok.token_bytes(spoken_slot) != "<ai_spoken_slot>" || tok.token_bytes(kListen) != "<|listen|>")
             throw std::runtime_error("incompatible duplex vocabulary");
-        decode(spoken_slot, nullptr, true);
+        decode(spoken_slot);
         const float p = 1.0f / (1.0f + std::exp(logits[kListen] - logits[kSpeak]));
-        bool reply = !cut && (speaking || p > 0.5f);
         int stop = kListen;
-        if (!reply) {
+        if (cut || !(speaking || p > kSpeakAbove)) {
             emit(Listen, seq);
         } else {
-            int next = decode(kSpeak, nullptr);
+            decode(kSpeak);
             std::vector<int32_t> ids;
             Rows hidden;
             std::string text;
             stop = kChunkEnd;
-            bool final = false;
-            for (int i = 0; i < 18; ++i) {
-                if (next == kChunkEnd || next == kSpeechEnd || next == kListen) {
+            while (ids.size() < kUnitTokens) {
+                const int32_t next = picker.pick(logits);
+                if (next == kChunkEnd || next == kSpeechEnd) {
                     stop = next;
                     break;
                 }
@@ -207,24 +205,17 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
                     media.interrupt();
                     emit(Cut, seq);
                     stop = kListen;
-                    ids.clear();
                     break;
                 }
-                if (next < 0 || next >= 248144) throw std::runtime_error("invalid duplex output ID");
                 if (!tok.is_special(next)) text += tok.token_bytes(next);
                 ids.push_back(next);
                 hidden.resize(ids.size() * kWidth);
-                next = decode(next, hidden.data() + hidden.size() - kWidth);
-                if (ids.back() == kTurnEnd) {
-                    final = true;
-                    if (next == kSpeechEnd) stop = next;
-                    break;
-                }
+                decode(next, hidden.data() + hidden.size() - kWidth);
             }
             if (!speaking) turn_units = 0;
-            if (++turn_units >= 32 || stop == kListen) final = true;
+            const bool final = ++turn_units >= 32 || stop == kListen || (!ids.empty() && ids.back() == kTurnEnd);
             speaking = !final;
-            if (!ids.empty()) {
+            if (stop != kListen && !ids.empty()) {
                 if (!text.empty()) emit(Text, seq, text.data(), (uint32_t) text.size());
                 media.unit(seq, ids, hidden, final);
             }

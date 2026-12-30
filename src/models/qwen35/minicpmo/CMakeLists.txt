@@ -28,16 +28,21 @@ target_link_libraries(minicpmo-media PRIVATE omni)
 if(UNIX AND NOT APPLE)
   target_link_options(minicpmo-media PRIVATE -Wl,--exclude-libs,ALL)
 endif()
-add_executable(basalt-minicpmo main.cpp realtime.cpp)
+add_executable(basalt-minicpmo main.cpp picker.cpp realtime.cpp)
 basalt_ship_to_bin(basalt-minicpmo)
 add_custom_command(TARGET basalt-minicpmo POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${BASALT_MINICPM_OMNI}/tools/omni/assets/default_ref_audio/default_ref_audio.wav"
           "$<TARGET_FILE_DIR:basalt-minicpmo>/minicpmo-reference.wav")
-target_include_directories(basalt-minicpmo PRIVATE ${_gpu_include_directories})
+target_include_directories(basalt-minicpmo PRIVATE ${_gpu_include_directories} "${BASALT_MINICPM_OMNI}")
 target_link_libraries(basalt-minicpmo PRIVATE model_qwen35 minicpmo-media ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  # the words a live reply may hold, and how they are drawn (no GPU)
+  add_executable(minicpmo_picker_test "${PROJECT_SOURCE_DIR}/tests/models/qwen35/minicpmo_picker_test.cpp" picker.cpp)
+  target_include_directories(minicpmo_picker_test PRIVATE "${PROJECT_SOURCE_DIR}/src" "${BASALT_MINICPM_OMNI}")
+  target_link_libraries(minicpmo_picker_test PRIVATE warnings)
+  basalt_cpu_test(NAME minicpmo_picker_test COMMAND minicpmo_picker_test)
   set(fixture "${BASALT_MINICPM_OMNI}/tools/omni/assets/test_case/duplex_omni_test_case/duplex_omni_test_case_0000.jpg")
   basalt_gpu_test(NAME minicpmo_media_test COMMAND "${CMAKE_COMMAND}"
     "-DEXE=$<TARGET_FILE:basalt-minicpmo>" "-DIMAGE=${fixture}"
