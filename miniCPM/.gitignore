@@ -1,0 +1,4 @@
+node_modules/
+MiniCPM-o-Demo/
+*.log
+test-results/

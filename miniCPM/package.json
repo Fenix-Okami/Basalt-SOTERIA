@@ -1,0 +1,12 @@
+{
+  "name": "basalt-soteria-minicpm",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "start": "node realtime.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": { "ws": "8.22.1" },
+  "devDependencies": { "playwright": "1.64.1" }
+}

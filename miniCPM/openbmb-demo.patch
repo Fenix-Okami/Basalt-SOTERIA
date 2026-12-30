@@ -1,0 +1,111 @@
+diff --git a/app/playground/app/App.tsx b/app/playground/app/App.tsx
+index bd54739..3d12ab6 100644
+--- a/app/playground/app/App.tsx
++++ b/app/playground/app/App.tsx
+@@ -513,5 +513,6 @@ function PlaygroundApp({ mobile, bootstrap, catalog }: {
+   function activateWithLang(nextRoute: Route, nextToggles: Toggles, nextLang: Lang, start = false) {
+     if (nextRoute.kind === 'gallery' && !hasGallery) nextRoute = { kind: 'main' };
+-    if (nextRoute.kind === 'case' && !galleryCases.some((c) => c.id === nextRoute.id)) {
++    const requested = nextRoute;
++    if (requested.kind === 'case' && !galleryCases.some((c) => c.id === requested.id)) {
+       nextRoute = { kind: 'main' };
+     }
+diff --git a/app/playground/server/settings-presets/default.json b/app/playground/server/settings-presets/default.json
+index 0f9198d..e3d6f7f 100644
+--- a/app/playground/server/settings-presets/default.json
++++ b/app/playground/server/settings-presets/default.json
+@@ -3,5 +3,5 @@
+   "label": "Default",
+   "description": "Default session configuration",
+-  "language": "zh",
++  "language": "en",
+   "settings": {
+     "generateAudio": true,
+diff --git a/app/playground/shared/session/controller.ts b/app/playground/shared/session/controller.ts
+index 1876348..0f81fba 100644
+--- a/app/playground/shared/session/controller.ts
++++ b/app/playground/shared/session/controller.ts
+@@ -1043,4 +1043,6 @@ export class SessionController {
+   }
+   private requireModel(settings: SessionSettings) {
++    if (new URL(settings.apiBase).origin !== location.origin)
++      throw new Error('This Basalt build only connects to its local server.');
+     apiTarget(settings.apiBase);
+     if (settings.modelId !== MINICPM_MODEL_ID)
+@@ -1469,4 +1471,6 @@ export class SessionController {
+         session.onProtocolEvent = (event: any) => {
+           if (!current()) return;
++          if (event.dir === 'server' && event.type === 'response.unit.started' && event.full?.interrupt)
++            this.interruptPlayback();
+           if (event.dir === 'server' && event.full) this.ordinaryUnit(event.full);
+           if (event.type === 'session.created') this.sessionFacts(event.full || {});
+diff --git a/app/playground/shared/session/options.ts b/app/playground/shared/session/options.ts
+index 4731906..026131d 100644
+--- a/app/playground/shared/session/options.ts
++++ b/app/playground/shared/session/options.ts
+@@ -20,6 +20,5 @@ export function normalizeMaxSliceNums(value: unknown): SessionSettings['maxSlice
+ 
+ export const MINICPM_MODEL_ID = 'MiniCPM-o-5.5';
+-export const DEFAULT_API_BASE =
+-  import.meta.env.VITE_PLAYGROUND_DEFAULT_API || 'https://api.modelbest.cn';
++export const DEFAULT_API_BASE = location.origin;
+ export const fcAllowed = import.meta.env.VITE_PLAYGROUND_ALLOW_FC !== '0';
+ 
+diff --git a/app/playground/shared/ui/DeveloperPanel.tsx b/app/playground/shared/ui/DeveloperPanel.tsx
+index 2e3683a..09e6c32 100644
+--- a/app/playground/shared/ui/DeveloperPanel.tsx
++++ b/app/playground/shared/ui/DeveloperPanel.tsx
+@@ -24,7 +24,4 @@ import { DesignIcon } from './DesignIcon';
+ import { Field, IconButton, Section, Toggle } from './controls';
+ import { t } from '../i18n';
+-import {
+-  connectionPatch,
+-} from '../session/connections';
+ import { apiTarget } from '../session/urls';
+ import { DEFAULT_SPEED_PROBE_URL, resolveSpeedProbeUrl } from '../network/probe';
+@@ -114,5 +111,4 @@ export function DeveloperPanel({
+     key in draft ? (draft[key] as SessionSettings[K]) : settings[key];
+   const edit = (patch: Partial<SessionSettings>) => setDraft((value) => ({ ...value, ...patch }));
+-  const connection = { ...settings, ...draft };
+   const wantsVideo = controller.definition.video || (controller.definition.protocol === 'fc' && pick('fcVideo'));
+   const file = wantsVideo && pick('inputMode') === 'file' ? pick('inputFile') : undefined;
+@@ -127,5 +123,4 @@ export function DeveloperPanel({
+   const fixedSize = !negotiateSlices || settings.lockVideoResolution !== false || fixedCameraSize
+     ? availableSize : null;
+-  const editConnection = (patch: Partial<SessionSettings>) => edit(connectionPatch(connection, patch));
+   const speedProbeUrl = pick('speedProbeUrl') ?? DEFAULT_SPEED_PROBE_URL;
+   let probeValidationError = '';
+@@ -339,22 +334,5 @@ export function DeveloperPanel({
+         </Section>
+         <Section title={t('API')} open>
+-          <Field label={t('API 地址')}>
+-            <input
+-              type="text"
+-              value={pick('apiBase')}
+-              placeholder={t('https://host:port/e/端点名')}
+-              disabled={busy}
+-              onChange={(e) => editConnection({ apiBase: e.target.value })}
+-            />
+-          </Field>
+-          <p className="field-hint">
+-            {t('可以填服务地址、端点（…/e/端点名）或完整 API 地址。')}
+-          </p>
+-          <Field label={t('API Key')}>
+-            <input type="password" autoComplete="off" value={pick('apiKey') || ''}
+-              placeholder={t('保存到当前浏览器设置')} disabled={busy}
+-              onChange={(e) => editConnection({ apiKey: e.target.value })} />
+-          </Field>
+-          <p className="field-hint">{t('Key 只保存在当前浏览器设置中，并绑定到填写时的 API 地址。')}</p>
++          <p className="field-hint">Basalt-SOTERIA · {location.origin}</p>
+         </Section>
+         <Section title={t('视频理解')} open>
+diff --git a/app/playground/vite.config.ts b/app/playground/vite.config.ts
+index a79c710..fa55a98 100644
+--- a/app/playground/vite.config.ts
++++ b/app/playground/vite.config.ts
+@@ -142,4 +142,5 @@ export default defineConfig(({ mode }) => {
+     preview: { port: 5186, strictPort: true, https },
+     build: {
++      assetsInlineLimit: 0, // AudioWorklet modules need same-origin URLs under the local CSP.
+       target: 'es2022',
+       chunkSizeWarningLimit: 700,

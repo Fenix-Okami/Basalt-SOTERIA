@@ -57,8 +57,19 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 /// stops it with their lines. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     if (argc <= 2) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: basalt serve --minicpm | --config FILE | MODEL.basalt [--python PY] [server args...]");
         return 2;
+    }
+    // The local console is an alternative entry point. It checks the GPU only when a
+    // browser starts a session, and resolves user-supplied paths from the caller's cwd.
+    if (std::strcmp(argv[2], "--minicpm") == 0) {
+        const auto root = basalt::platform::install_root();
+        if (root.empty()) { basalt::log::error("basalt serve", "cannot find the install directory"); return 1; }
+        std::vector<std::string> cmd = {"node", root + "/miniCPM/realtime.mjs"};
+        cmd.insert(cmd.end(), argv + 3, argv + argc);
+        basalt::platform::exec_replacing(cmd);
+        basalt::log::error("basalt serve", "cannot start Node.js: %s", std::strerror(errno));
+        return 1;
     }
     ServerArgs sa;
     if (!read_server_args(argc, argv, sa)) return 2;
@@ -74,6 +85,7 @@ int serve_subcommand(int argc, char** argv) {
     // a request for the server's help needs nothing of the machine
     bool help = false;
     for (const std::string& a : sa.args) help = help || a == "--help" || a == "-h";
+    if (help) basalt::log::info("basalt serve", "optional local voice and video console: basalt serve --minicpm --help");
     if (!help && !run_checks("basalt serve", exe, src_dir, sa, /*quiet=*/true)) return 1;
     std::vector<std::string> args = {sa.python, "-m", "serve.server", "--engine-bin", exe};
     args.insert(args.end(), sa.args.begin(), sa.args.end());

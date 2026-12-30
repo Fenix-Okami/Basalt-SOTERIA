@@ -3,7 +3,15 @@
 Basalt runs the language model on a Blackwell GPU using its `qwen35moe` engine. The optional
 `basalt-minicpmo` executable links OpenBMB's audio and image encoders, speech decoder,
 projector and Token2Wav vocoder on the CPU. They exchange embeddings, token IDs and hidden
-states with Basalt in the same process. There is no second language model or background server.
+states with Basalt in the same process. Only one language model is loaded.
+
+## Local voice and video console
+
+After the native build and `npm --prefix miniCPM ci --omit=dev`, run
+`.\bin\basalt.exe serve --minicpm` and open [SOTERIA](http://127.0.0.1:9529/).
+This opt-in mode loads the model when a session starts. See the
+[console guide](../../miniCPM/README.md) for camera and screen sharing, the optional
+OpenBMB interface, and limitations of the experimental duplex path.
 
 ## Run a turn on Windows
 
@@ -30,8 +38,7 @@ writes mono 24 kHz PCM16 audio using OpenBMB's bundled reference voice. Keep
 
 This is one turn per invocation, with greedy decoding, 2,048 positions including media and
 reply, and `--max-new 128` by default. Keep clips short. The language model releases its GPU
-allocations before speech synthesis. Live microphone input, duplex streaming and video
-are outside this command.
+allocations before speech synthesis. For live microphone input and video, use the console.
 
 ## Serve text chat
 

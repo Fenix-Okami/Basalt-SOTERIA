@@ -1,0 +1,101 @@
+# SOTERIA · MiniCPM-o 5.5
+
+The console is an opt-in mode of `basalt serve`. It hosts the SOTERIA interface and,
+if installed, the OpenBMB demo. Each session uses one native Basalt NVFP4 model.
+Ordinary text serving is unchanged and does not require Node.js.
+
+## Start on Windows
+
+From the Basalt-SOTERIA checkout, with the native binaries and dependencies installed, run
+
+```powershell
+.\bin\basalt.exe serve --minicpm
+```
+
+Open [SOTERIA](http://127.0.0.1:9529/). Keep the terminal open until you finish.
+Use **End session** to release the model and **Ctrl+C** to stop the console.
+Omit `--minicpm` to use the regular `serve --model` or `serve --config` command.
+Put `--minicpm` immediately after `serve`. This mode does not start a second text server.
+
+* **Check devices** tests the microphone level and camera preview inside the browser.
+  It works while the GPU is busy. The settings dialog also lets you choose devices
+  and enter an optional system prompt, up to 2,048 UTF-8 bytes.
+* **Voice** uses microphone input alone. **Camera** and **Screen** open a local preview
+  immediately after permission. Choose **Voice** to release the preview. Pick a mode
+  before starting a session. Screen sharing captures the chosen surface without system audio.
+* **Start session** requests microphone access and loads the local model on demand.
+  Use headphones to reduce interruptions from speaker echo. The orange waveform reacts to
+  both input and playback. The two buttons beside the session control mute each independently.
+* **Transcript** shows streaming assistant captions. Your turns show microphone activity
+  and duration. The model protocol does not supply verbatim user captions. Download the text
+  before clearing, reloading or starting another conversation. The SOTERIA page keeps
+  the current transcript in memory only.
+
+The server binds to `127.0.0.1:9529` and accepts same-origin browser sessions.
+One session at a time can use the GPU. The browser polls the local availability check.
+On start, the launcher checks GPU 0 with `nvidia-smi` and declines to load if it reports
+less than 11,800 MiB free or utilization of 25% or more. These checks are snapshots.
+Keep the console stopped while another job needs exclusive use of the card.
+
+## Setup from a fresh checkout
+
+1. Follow the [native build and weights guide](../docs/models/minicpm-o-5_5.md)
+   for both `basalt` and `basalt-minicpmo`. Use the matching revision of the OpenBMB
+   media patch, which includes `omni_media_duplex`. An older one-shot build needs a rebuild.
+2. Use Node.js 22.18 or newer and run `npm --prefix miniCPM ci --omit=dev`.
+   The SOTERIA page is static and needs no bundler. Its fonts come from `serve/web/fonts`.
+3. Start the console. The default pack and media paths are the ones shown below,
+   relative to the checkout. For a different layout pass paths relative to your shell.
+
+```powershell
+.\bin\basalt.exe serve --minicpm --model "..\LLMs\MiniCPM-o-5_5\MiniCPM-o-5_5-NVFP4.basalt" --media-dir "..\LLMs\MiniCPM-o-5_5\GGUF"
+```
+
+## Optional OpenBMB demo
+
+The [original frontend](https://github.com/OpenBMB/MiniCPM-o-Demo/tree/5e58b30ca495de2ac5809ee0c6fc3f7244cf9dd2)
+is a separate, ignored checkout. The integration patch pins requests to the console origin,
+removes the API-key fields, enables English by default, forwards interruption events and
+keeps audio worklets in local files. For a fresh installation, run these steps once.
+
+```powershell
+$demo = "miniCPM\MiniCPM-o-Demo"
+git clone https://github.com/OpenBMB/MiniCPM-o-Demo.git $demo
+git -C $demo checkout 5e58b30ca495de2ac5809ee0c6fc3f7244cf9dd2
+$patch = (Resolve-Path miniCPM\openbmb-demo.patch).Path
+git -C $demo apply --check $patch
+git -C $demo apply $patch
+Push-Location "$demo\app\playground"
+npm ci --no-audit --no-fund --ignore-scripts
+$env:VITE_PLAYGROUND_ALLOW_FC = "0"
+$env:VITE_PLAYGROUND_DEFAULT_SLIDING_WINDOW_MODE = "off"
+npm run build
+Pop-Location
+```
+
+Restart the console and open **Settings → OpenBMB demo** or go to
+[the official interface](http://127.0.0.1:9529/official/). Use `--demo DIR` to select
+a different trusted patched checkout. The server imports that checkout's application
+and preset handlers. Both pages share the same session limit. Advanced cloud tools,
+remote API settings and context sliding are unavailable in this bridge.
+
+## Live mode and tests
+
+The browser sends one second of 16 kHz mono float32 audio per input unit, with one JPEG
+when video is enabled. The native helper encodes video asynchronously and sends back
+text and 24 kHz speech. Input capture continues during playback. Sustained voice input can
+cut a reply. The server drops queued silence first when inference falls behind.
+The live context limit is 16,384 positions including media. Start a new session at the limit.
+
+Duplex inference is experimental. The first native run on an RTX 5070 Ti produced text,
+but video lagged and the audio pipe lost synchronization. The Windows pipe now uses
+binary mode. Real-time playback and sustained video throughput still need a hardware retest.
+
+The tests use Node's test runner and installed Chrome. They exercise a temporary loopback
+endpoint, fake browser media and in-memory native pipes, without probing the GPU or loading
+weights. The optional demo test skips when its build is absent.
+
+```powershell
+npm --prefix miniCPM ci --ignore-scripts
+npm --prefix miniCPM test
+```
