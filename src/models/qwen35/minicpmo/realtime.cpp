@@ -160,7 +160,9 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
     emit(Ready, (uint32_t) pos);
 
     bool speaking = false;
-    bool opening = true;  // the first second always listens: with nothing before it, silence alone can start a reply
+    // Until the first second with sound or a picture there is nothing to reply to. Exact silence, such as a muted
+    // microphone, could start a reply all the same: the model then repeats the words of its voice's recording.
+    bool opening = true;
     Picker picker;
     Rows logits(tok.vocab_size());
     Rows pcm(16000);
@@ -172,7 +174,11 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
         if (!seq) break;
         if (size > 2 * 1024 * 1024) throw std::runtime_error("oversize video frame");
         receive(pcm.data(), pcm.size() * sizeof(float));
-        for (float x : pcm) if (!std::isfinite(x) || std::abs(x) > 4) throw std::runtime_error("invalid input audio");
+        float peak = 0;
+        for (float x : pcm) {
+            if (!std::isfinite(x) || std::abs(x) > 4) throw std::runtime_error("invalid input audio");
+            peak = std::max(peak, std::abs(x));
+        }
         jpeg.resize(size);
         receive(jpeg.data(), size);
         if (media.failed()) throw std::runtime_error("speech synthesis failed");
@@ -246,7 +252,7 @@ void converse(dense::Session& session, program::Tokenizer& tok, Media& media,
                 media.unit(seq, ids, hidden, final);
             }
         }
-        opening = false;
+        opening = opening && peak == 0 && !size;
         // Close the unit in the next prefill to avoid three separate GPU launches.
         input.token(stop);
         input.text("</ai_spoken_slot></unit>");
