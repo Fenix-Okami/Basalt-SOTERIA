@@ -13,8 +13,11 @@ class Microphone extends AudioWorkletProcessor {
     this.count = 0;
   }
   process(inputs, outputs) {
+    // Chrome moves a context that stays silent for a while to a coarse timer, and the microphone falls behind.
+    // This level keeps the context awake and is far too low to hear.
+    const quiet = outputs[0][0].fill(1e-6);
     if (!this.active) return true;
-    const samples = inputs[0][0] || outputs[0][0];
+    const samples = inputs[0][0] || quiet;
     let energy = 0;
     for (const sample of samples) {
       const x = this.muted ? 0 : sample;

@@ -114,6 +114,17 @@ test('simulated duplex camera, microphone, playback, interrupts, captions and te
   await page.click('#start');
 });
 
+test('the microphone context is never silent, and never heard', async t => {
+  const page = await pageFor(t,await fixture(t));
+  const levels = await page.evaluate(async () => {
+    const context = new OfflineAudioContext(1,1280,16000);
+    await context.audioWorklet.addModule('/mic.js');
+    new AudioWorkletNode(context,'minicpm-mic',{outputChannelCount:[1]}).connect(context.destination);
+    return [...(await context.startRendering()).getChannelData(0)];
+  });
+  assert(levels.every(level => level > 0 && level < 1e-5));
+});
+
 test('optional OpenBMB app connects to the local bridge', {
   skip: !existsSync(playground + 'dist/index.html'),
 }, async t => {

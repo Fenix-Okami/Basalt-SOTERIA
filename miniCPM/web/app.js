@@ -322,7 +322,7 @@ async function beginSession() {
     s.analyser.connect(s.audio.destination);
     s.mic = new AudioWorkletNode(s.capture,'minicpm-mic',{outputChannelCount:[1]});
     s.mic.port.onmessage = ({data}) => sendUnit(s,data);
-    // The worklet writes silence to its output. Only the remote reply is audible.
+    // The worklet's own output is too quiet to hear. Only the remote reply is audible.
     s.capture.createMediaStreamSource(stream).connect(s.mic).connect(s.capture.destination);
     updateMic(s);
     const url = new URL('/v1/realtime',location.href);
