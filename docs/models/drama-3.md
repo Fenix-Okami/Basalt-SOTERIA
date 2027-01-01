@@ -6,7 +6,8 @@ Run offline speech synthesis on one Blackwell GPU. The `.basalt` file holds the 
 MoE backbone, the tokenizer, all 192 BF16 codebook decoder tensors, configuration, waveform
 codec, license and notice. After conversion the original checkpoint folder can stay offline.
 The speech command requires the Basalt library and the Fish Speech Python environment below.
-It has no chat server dependency.
+It has no chat server dependency. An [HTTP server](#http-server) with a [web console](#web-console)
+and [saved voices](#saved-voices) runs in the same environment.
 
 ## Synthesize
 
@@ -144,6 +145,78 @@ Pass `stream=function` to `speak` to receive each piece as soon as it is ready. 
 For voices, pass `SpeechSession(path, voices=[("narrator.wav", "The words spoken in the sample.")])`.
 They stay fixed until the context exits, which releases the model and codec.
 
+## HTTP server
+
+```powershell
+$py = '..\Speech\envs\drama3\Scripts\python.exe'
+$pack = '..\Speech\models\Drama-3-NVFP4-Oct29.basalt'
+& $py -m src.models.qwen35.drama3_server --model $pack
+```
+
+It listens on <http://127.0.0.1:8080>, where the [web console](#web-console) is too. `GET /health` says `"loaded": true` once it can speak;
+requests that come earlier wait. Ctrl+C stops it.
+
+```powershell
+curl.exe http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" -d '{\"input\": \"Did you hear that?\"}' -o question.mp3
+```
+
+`POST /v1/audio/speech` takes the JSON of OpenAI's speech API and answers with the whole audio file:
+
+| Field | |
+| --- | --- |
+| `input` | The text, with speaker tags for a dialogue. Up to 1 MB with the rest of the request. |
+| `voice` | A saved voice's name, or a list with one for each speaker: `["anna", "ben"]` speaks `<\|speaker:0\|>` as anna. Without it, or with `default`, no sample is used. |
+| `instructions` | How to speak the whole text, in your own words: `icy calm, as if you already accepted it`. Up to 200 characters. |
+| `response_format` | `mp3` (default), `wav` or `flac`, all 44.1 kHz mono. |
+| `seed` | Default 42. |
+
+- **Batching:** requests that arrive separately are spoken together, up to `--batch` of them (1, 2, 4 or 8, default 4), each with its own
+  voice and seed. A new one joins at the next frame while the others go on, and takes the place of the first that is done when all are
+  taken. The rest wait in order of arrival. A request whose client hangs up is dropped.
+- **Not supported:** streaming and `speed` are refused. `model` is not checked, as there is only one.
+- **Long prompts:** voices, history and text share 4,096 rows, which leaves about 80 s for the samples of one request. The others pause
+  while a new request's prompt is read, 0.2 s for a short text and 1 to 2 s for a voice that its place in the batch did not speak last.
+- **Failures:** a request that fails [twice](#text-and-takes) gets a 500 and the others go on.
+- **Access:** only this computer, unless `--host 0.0.0.0` opens it to the network. Then set `--api-key` or `--api-key-file`; clients send the
+  key as `Authorization: Bearer KEY`.
+- **Other options:** `--port` (default 8080, like Basalt's own server), `--voices` (the folder of saved voices,
+  default `voices`), `--max-frames` and `--no-cpu-experts`.
+- **One model at a time:** Drama 3 and [MiniCPM-o](minicpm-o-5_5.md) do not fit on one 16 GB card together. Their servers use different
+  ports, 8080 and 9529, but stop the speech server before starting a MiniCPM-o session.
+
+## Web console
+
+[`Console`](../../src/models/qwen35/drama3_console.py) shows the server in Basalt's [web console](../console.md): the expert map
+lights the experts that the speech uses, a frame counts as a token in the speeds, and the queue lists the texts that wait. What only a
+chat model can do is switched off: Chat, Bench, Config, prices, and load, unload and sleep.
+
+**Requests** has each text with its voice and direction, and plays the audio. The server keeps the latest 50 requests in memory, with up
+to 64 MiB of audio. **Clear all** removes them, and with `--api-key` nobody sees them without the key.
+
+The map is read from the card once a second. If the map changes only once a
+second, the system asks for reduced motion: on Windows, turn on Settings > Accessibility > Visual effects > Animation effects.
+
+## Saved voices
+
+**Voices** in the top bar of the server's console (`/voices`) saves a voice under a name, from a sound file or the microphone and the
+exact words in it. Pick one, type a text and press Speak. The field above the text is the `instructions` of a request. Tags such as
+`[laughs]` or `<whisper>these words</whisper>` go into the text, and the page's Guide has examples to try. What was spoken stays in
+the page's History until a reload, with its seed and a download. Without a seed each press gives a new take. Browsers allow the
+microphone only on this computer or over HTTPS.
+
+| Route | |
+| --- | --- |
+| `GET /v1/audio/voices` | The saved voices. |
+| `POST /v1/audio/voices` | Save one: `{"name": "anna", "text": "The exact words.", "audio": "<base64 of a WAV, FLAC or MP3>"}`, 1 to 60 s long and up to 30 MB in all. |
+| `GET /v1/audio/voices/{name}/sample` | Its recording, as WAV. |
+| `DELETE /v1/audio/voices/{name}` | Delete it for good. |
+
+- **Names** have up to 40 letters, digits, spaces or `.` `'` `-` `_`. Case makes no difference.
+- **The words** hold no speaker tags: a request's `voice` list says who speaks.
+- **Saving** takes several seconds. It encodes the sample on the processor, with several GB of RAM for that time, and takes
+  no VRAM. Speaking with a saved voice does not encode it again.
+- **On disk** each voice is a folder with its recording, words and codes, which can be copied to another server before it starts.
+
 ## Windows build and runtime
 
 Start with the [build prerequisites](../building.md). These commands use Visual Studio 2026
@@ -241,11 +314,11 @@ host and CUDA streams, and between lines alone and together. The speech test che
 Fish's with the same INT8 weights, and both WAV headers and lengths across reuse.
 Listen to the result or transcribe it separately to check the words.
 
-For recovery tests alone, leave `BASALT_DRAMA3_PACK` unset and use the Fish Python environment.
-The codebook decoder tests will be skipped.
+For the recovery, console, server and voice tests alone, leave `BASALT_DRAMA3_PACK` unset and use the Fish
+Python environment. The codebook decoder tests will be skipped.
 
 ```powershell
-& $py -B -m unittest discover -s tests/models/qwen35 -p drama3_reliability.py
+& $py -B -m unittest discover -s tests/models/qwen35 -p "drama3_*.py"
 ```
 
 Run the routed expert test on an idle GPU. It compares single rows, whose experts are copied from
