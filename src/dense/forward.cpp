@@ -167,7 +167,7 @@ model::Result Session::expert_scores(std::vector<uint8_t>& homes, std::vector<fl
     const size_t E = (size_t) g_.moe_experts;
     homes.clear();
     scores.clear();
-    half_life = host_experts_ ? kernels::moe::kShareRows : kernels::moe::kKeepRows;
+    half_life = m_.host_experts ? kernels::moe::kShareRows : kernels::moe::kKeepRows;
     std::vector<unsigned long long> at(E);
     for (const Layer& L : m_.wd.layers) {
         if (L.n_slots <= 0) continue;

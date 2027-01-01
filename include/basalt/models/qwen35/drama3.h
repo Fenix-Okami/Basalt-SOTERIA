@@ -52,7 +52,7 @@ typedef struct Drama3Map {
     int cells;                           //    slices are of `total` weight bytes without uses
     int64_t total;
     uint8_t homes[DRAMA3_MAP_CELLS];     // 0 in VRAM, 2 in RAM
-    uint32_t uses[DRAMA3_MAP_CELLS];     // since the last map, estimated from decaying scores. Lines that step together count once
+    uint32_t uses[DRAMA3_MAP_CELLS];     // since the last map, estimated from decaying scores
     uint64_t rows, copied, computed;     // since opening: rows read, experts copied to the card and computed by the processor
     int64_t held, expert_bytes;          // pairs in VRAM and the bytes of one. 0 if all experts stay on the card
 } Drama3Map;

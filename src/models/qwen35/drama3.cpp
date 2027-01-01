@@ -86,8 +86,7 @@ struct Drama3Session {
     std::vector<Line> lines;
     int line = 0, device = 0, context = 0;
     uint64_t rows = 0;
-    uint64_t turns = 0;              // times that the experts' scores decayed: rows, where lines that step together count once
-    std::vector<float> scores;       // the experts' at the last drama3_map, after `scored` turns
+    std::vector<float> scores;       // the experts' at the last drama3_map, after `scored` rows
     uint64_t scored = 0;
 };
 
@@ -191,7 +190,6 @@ int forward(Drama3Session* h, const int32_t* ids, const float* rows, int n, bool
         }
         line.pos = pos + n;
         h->rows += (uint64_t) n;
-        h->turns += (uint64_t) n;
     });
 }
 }  // namespace
@@ -266,7 +264,6 @@ extern "C" int drama3_step_lines_cuda(Drama3Session* h, const int32_t* lines, in
         check(basalt::dense::Session::feature_lines(decoders.data(), pos.data(), batch));
         for (int k = 0; k < n; ++k) h->lines[(size_t) lines[k]].pos = (int) pos[(size_t) k] + 1;
         h->rows += (uint64_t) n;
-        ++h->turns;
     });
 }
 extern "C" int drama3_map(Drama3Session* h, Drama3Map* map) {
@@ -284,12 +281,12 @@ extern "C" int drama3_map(Drama3Session* h, Drama3Map* map) {
         check(decoder.expert_scores(pair_homes, scores, half_life));
         map->experts = !scores.empty();
         if (map->experts) {
-            // A score is a pair's uses, each halved every half_life turns. Taking the last map's score off leaves the uses
+            // A score is a pair's uses, each halved every half_life rows. Taking the last map's score off leaves the uses
             // since, scaled from their decayed number to their number. Only a cell's sum is rounded to whole uses.
             constexpr int kFine = 256;
-            const auto turns = (double) (h->turns - h->scored);
-            const double step = std::exp2(-1.0 / half_life), left = std::pow(step, turns);
-            const double scale = turns > 0 ? turns * (1 - step) / (1 - left) : 0;
+            const auto rows = (double) (h->rows - h->scored);
+            const double step = std::exp2(-1.0 / half_life), left = std::pow(step, rows);
+            const double scale = rows > 0 ? rows * (1 - step) / (1 - left) : 0;
             h->scores.resize(scores.size());
             std::vector<uint32_t> uses(scores.size());
             for (size_t i = 0; i < uses.size(); ++i)
@@ -300,7 +297,7 @@ extern "C" int drama3_map(Drama3Session* h, Drama3Map* map) {
             basalt::core::expert_map_build(pair_homes, uses, homes, routed);
             for (uint32_t& u : routed) u = (u + kFine / 2) / kFine;
             h->scores = std::move(scores);
-            h->scored = h->turns;
+            h->scored = h->rows;
         } else {
             require(decoder.weight_map(map->total, homes, routed), "the decoder does not know its layers' sizes");
         }

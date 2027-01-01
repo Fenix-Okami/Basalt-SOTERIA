@@ -119,13 +119,13 @@ void together(Drama3Session* h, const std::vector<float>& rows, const std::vecto
     if (!drama3_step_lines_cuda(h, twice, 2, in, next, scores, nullptr)) throw std::runtime_error("accepted a line twice");
 }
 
-// The map after `steps` turns of one line: with few rows the scores have barely decayed, so the uses are nearly exact.
-void map_follows(Drama3Session* h, int steps) {
+// The first map of a session. Every row uses as many experts, so the sum of the uses is exact but for its rounding.
+void map_follows(Drama3Session* h) {
     Drama3Map m{};
     check(drama3_map(h, &m));
     uint64_t uses = 0;
     for (int c = 0; c < m.cells; ++c) uses += m.uses[c];
-    const uint64_t routed = (uint64_t) steps * 40 * 8;
+    const uint64_t routed = m.rows * 40 * 8;
     std::printf("map: %d cells of %lld, %llu uses for %llu routed\n", m.cells, (long long) m.total, (unsigned long long) uses,
                 (unsigned long long) routed);
     if (m.cells != DRAMA3_MAP_CELLS || (m.experts && (m.total != 40 * 256 || uses * 50 < routed * 49 || uses * 50 > routed * 51)))
@@ -206,13 +206,14 @@ int main(int argc, char** argv) try {
     h.reset(drama3_open(path, n, 3, 0, 0));
     if (!h) throw std::runtime_error(drama3_error());
     together(h.get(), rows, hidden, logits);
+    map_follows(h.get());
     std::puts("ok: lines continued together agree");
     // The CPU takes its share of single rows. It rounds them, so they come close to the card's alone.
     h.reset();
     h.reset(drama3_open(path, n, 1, 0, 1));
     if (!h) throw std::runtime_error(drama3_error());
     step_all(rows.data(), n, cached.data(), scores.data());
-    map_follows(h.get(), n);
+    map_follows(h.get());
     double apart = 0, size = 0;
     for (size_t i = 0; i < hidden.size(); ++i) {
         apart += (cached[i] - hidden[i]) * (cached[i] - hidden[i]);
